@@ -120,13 +120,12 @@ fn other_msp() -> PartyRef {
 fn platform(id: &str, party: &PartyRef, role: Role, base: &Url) -> ConnectedPlatform {
     ConnectedPlatform {
         platform_id: id.to_owned(),
-        parties: vec![(party.clone(), role)],
         status: ConnectionStatus::Connected,
         peer: Peer::builder(VersionNumber::V2_3_0, test_token("c"))
             .versions_url(base.join("versions"))
             .endpoint(ModuleId::Locations, InterfaceRole::Sender, base.join("locations"))
             .endpoint(ModuleId::Locations, InterfaceRole::Receiver, base.join("locations"))
-            .party(party.clone())
+            .role(party.clone(), role)
             .build(),
     }
 }
@@ -314,12 +313,11 @@ async fn a_party_that_does_not_implement_the_interface_is_a_4001_not_a_dropped_m
     // Connected, but only for the Sender interface.
     table.upsert(ConnectedPlatform {
         platform_id: "msp".to_owned(),
-        parties: vec![(msp(), Role::Emsp)],
         status: ConnectionStatus::Connected,
         peer: Peer::builder(VersionNumber::V2_3_0, test_token("c"))
             .versions_url(party.base.join("versions"))
             .endpoint(ModuleId::Locations, InterfaceRole::Sender, party.base.join("locations"))
-            .party(msp())
+            .role(msp(), Role::Emsp)
             .build(),
     });
 
@@ -404,4 +402,36 @@ async fn a_get_addressed_to_the_hub_on_a_receiver_interface_is_refused_not_broad
     let error = request.scenario(&hub_party()).expect_err("not a scenario the spec defines");
     assert!(matches!(error, OcpiError::NotRoutable(_)), "{error:?}");
     assert_eq!(error.status_code(), StatusCode::INVALID_PARAMETERS);
+}
+
+#[tokio::test]
+async fn a_downstream_429_is_relayed_with_its_retry_hint() {
+    // The limit is the receiver's; the requester is the one who has to slow down. Reporting it
+    // as a connection problem would invite an immediate retry.
+    let app = axum::Router::new().fallback(|| async {
+        (
+            http::StatusCode::TOO_MANY_REQUESTS,
+            [(http::header::RETRY_AFTER, "7")],
+            axum::Json(serde_json::json!({"status_code": 2000, "timestamp": "2024-01-15T10:00:00Z"})),
+        )
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("can bind");
+    let base = Url::new(format!("http://127.0.0.1:{}", listener.local_addr().expect("bound").port()))
+        .expect("valid URL");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let table = RoutingTable::new();
+    table.upsert(platform("msp", &msp(), Role::Emsp, &base));
+
+    let client = client();
+    let forwarder = Forwarder::new(client.transport(), &table, hub_party());
+    let request = forwardable(Method::PUT, Some(msp()), InterfaceRole::Receiver);
+    let relayed = forwarder.relay(&request, &msp(), RoutingHeaders::new(cpo(), msp())).await;
+    let error = relayed.outcome.expect_err("the party is busy");
+    assert!(
+        matches!(error, OcpiError::TooManyRequests { retry_after: Some(d) } if d.as_secs() == 7),
+        "{error:?}"
+    );
+    assert_eq!(error.http_status(), 429, "the hub answers the requester with the same status");
 }

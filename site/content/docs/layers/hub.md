@@ -58,8 +58,9 @@ sentence above.
 
 ## The pieces
 
-* **`RoutingTable`** — which platforms are connected, what roles they hold, and what version each
-  speaks. It produces the hub-specific `4001`/`4002`/`4003` status codes: unknown receiver,
+* **`RoutingTable`** — which platforms are connected, what roles they hold (their `Peer`'s
+  `roles`), and what version each speaks. A party in two roles is one broadcast target and one GET
+  All source. It produces the hub-specific `4001`/`4002`/`4003` status codes: unknown receiver,
   timeout, connection problem.
 * **`Forwarder`** — takes a request and a routing decision and produces the onward request, with
   the header rules already applied.

@@ -145,9 +145,9 @@ impl<T: serde::Serialize> IntoResponse for OcpiReply<T> {
 
 /// The HTTP response an [`OcpiError`] becomes.
 ///
-/// The mapping is [`OcpiError::http_status`], which encodes the whole of §status_codes: only five
-/// situations get an HTTP error, and everything that reached the OCPI layer is a `200 OK` with a
-/// four-digit code in the body.
+/// The mapping is [`OcpiError::http_status`]: only the HTTP-layer errors get an HTTP error status,
+/// and everything that reached the OCPI layer is a `200 OK` with a four-digit code in the body.
+/// [`OcpiError::TooManyRequests`] also gets a `Retry-After` header when it carries a delay.
 #[derive(Debug)]
 pub struct OcpiErrorResponse {
     error: OcpiError,
@@ -188,6 +188,10 @@ impl IntoResponse for OcpiErrorResponse {
             ids.write_to(&mut headers);
         }
         headers.insert(http::header::CONTENT_TYPE, HeaderValue::from_static(APPLICATION_JSON));
+        if let OcpiError::TooManyRequests { retry_after: Some(delay) } = &self.error {
+            let secs = crate::transport::retry_after_secs(*delay);
+            headers.insert(http::header::RETRY_AFTER, HeaderValue::from(secs));
+        }
 
         let status = HttpStatus::from_u16(self.error.http_status()).unwrap_or(HttpStatus::OK);
         let envelope: OcpiResponse<()> = self.error.to_response();
@@ -240,6 +244,19 @@ mod tests {
         let body = body_of(response).await;
         assert_eq!(body["status_code"], 1000);
         assert_eq!(body["data"]["id"], "LOC1");
+    }
+
+    #[tokio::test]
+    async fn too_many_requests_is_a_429_with_retry_after_and_an_envelope() {
+        let error = OcpiError::TooManyRequests { retry_after: Some(std::time::Duration::from_millis(1200)) };
+        let response = OcpiErrorResponse::new(error).into_response();
+        assert_eq!(response.status(), HttpStatus::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers().get(http::header::RETRY_AFTER).unwrap(), "2", "rounded up");
+        assert_eq!(body_of(response).await["status_code"], 2000);
+
+        let bare = OcpiErrorResponse::new(OcpiError::TooManyRequests { retry_after: None }).into_response();
+        assert_eq!(bare.status(), HttpStatus::TOO_MANY_REQUESTS);
+        assert!(bare.headers().get(http::header::RETRY_AFTER).is_none());
     }
 
     #[tokio::test]

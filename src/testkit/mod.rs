@@ -67,11 +67,14 @@ pub fn test_hub() -> PartyRef {
 /// An [`AuthenticatedPeer`](crate::server::AuthenticatedPeer) for a fully registered platform.
 #[cfg(feature = "server")]
 #[must_use]
-pub fn registered_peer(peer_id: &str, parties: Vec<PartyRef>) -> crate::server::AuthenticatedPeer {
+pub fn registered_peer(
+    peer_id: &str,
+    roles: Vec<crate::v2_3_0::credentials::PartyRole>,
+) -> crate::server::AuthenticatedPeer {
     crate::server::AuthenticatedPeer {
         peer_id: peer_id.to_owned(),
         role: crate::transport::TokenRole::C,
-        parties,
+        roles,
         version: VersionNumber::V2_3_0,
     }
 }
@@ -79,16 +82,18 @@ pub fn registered_peer(peer_id: &str, parties: Vec<PartyRef>) -> crate::server::
 /// An [`AuthenticatedPeer`](crate::server::AuthenticatedPeer) that still holds
 /// `CREDENTIALS_TOKEN_A`, for testing the scope rule.
 ///
-/// Takes the parties for the same reason [`registered_peer`] does: the ownership check compares
-/// the URL's owner against them, so a helper that guessed would make every ownership test a test
-/// of the guess.
+/// Takes the roles for the same reason [`registered_peer`] does: the ownership and role checks
+/// compare against them, so a helper that guessed would make every such test a test of the guess.
 #[cfg(feature = "server")]
 #[must_use]
-pub fn bootstrap_peer(peer_id: &str, parties: Vec<PartyRef>) -> crate::server::AuthenticatedPeer {
+pub fn bootstrap_peer(
+    peer_id: &str,
+    roles: Vec<crate::v2_3_0::credentials::PartyRole>,
+) -> crate::server::AuthenticatedPeer {
     crate::server::AuthenticatedPeer {
         peer_id: peer_id.to_owned(),
         role: crate::transport::TokenRole::A,
-        parties,
+        roles,
         version: VersionNumber::V2_3_0,
     }
 }

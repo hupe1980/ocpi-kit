@@ -92,5 +92,6 @@ including a `Tariff` with no `tax_included`. See
 ## Test parties and tokens
 
 `test_cpo()` is `NL/TNM`, `test_msp()` is `DE/ABC`, `test_hub()` is `NL/HUB`, and `test_token("c")`
-is the literal `test-token-c`. Recognisable constants on purpose: one that leaks into a log or a
+is the literal `test-token-c`. `registered_peer` and `bootstrap_peer` take the partner's
+`PartyRole`s. Recognisable constants on purpose: one that leaks into a log or a
 fixture is obvious at a glance.

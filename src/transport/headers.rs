@@ -45,6 +45,10 @@ pub const X_LIMIT: HeaderName = HeaderName::from_static("x-limit");
 /// `Location` — where a newly POSTed CDR can be retrieved.
 pub const LOCATION: HeaderName = HeaderName::from_static("location");
 
+/// `Retry-After` — how long a client should wait before trying again. See
+/// [`parse_retry_after`] and [`OcpiError::TooManyRequests`](super::OcpiError::TooManyRequests).
+pub const RETRY_AFTER: HeaderName = HeaderName::from_static("retry-after");
+
 /// The `Content-Type` OCPI bodies use.
 ///
 /// > *The HTTP header: Content-Type SHALL be set to `application/json` for any request that
@@ -228,9 +232,41 @@ fn split_link_entries(value: &str) -> Vec<&str> {
     out
 }
 
+/// Reads a `Retry-After` value: delta-seconds (`120`) or an HTTP-date
+/// (`Wed, 21 Oct 2015 07:28:00 GMT`), relative to `now`.
+///
+/// Total: anything else — a sign, a fraction, a number past `u64`, an empty or non-ASCII value —
+/// is `None`, because a hostile hint must not be able to break the client. A date in the past is
+/// zero.
+///
+/// Spec: RFC 9110 §10.2.3
+#[must_use]
+pub fn parse_retry_after(value: &HeaderValue, now: crate::types::DateTime) -> Option<core::time::Duration> {
+    let text = value.to_str().ok()?.trim();
+    if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+        return text.parse().ok().map(core::time::Duration::from_secs);
+    }
+    let at = time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc2822).ok()?;
+    let secs = at.unix_timestamp().saturating_sub(now.unix_timestamp());
+    Some(core::time::Duration::from_secs(u64::try_from(secs).unwrap_or(0)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_reads_seconds_and_dates_and_nothing_else() {
+        let now = crate::types::DateTime::parse("2015-10-21T07:27:00Z").unwrap();
+        let parse = |v: &[u8]| parse_retry_after(&HeaderValue::from_bytes(v).unwrap(), now);
+        assert_eq!(parse(b"120"), Some(core::time::Duration::from_secs(120)));
+        assert_eq!(parse(b" 0 "), Some(core::time::Duration::ZERO));
+        assert_eq!(parse(b"Wed, 21 Oct 2015 07:28:00 GMT"), Some(core::time::Duration::from_secs(60)));
+        assert_eq!(parse(b"Wed, 21 Oct 2015 07:00:00 GMT"), Some(core::time::Duration::ZERO), "past date");
+        for hostile in [&b"-1"[..], b"+5", b"1.5", b"18446744073709551616", b"", b"soon", b"\xff\xfe"] {
+            assert_eq!(parse(hostile), None, "{hostile:?}");
+        }
+    }
 
     #[test]
     fn a_hub_renews_the_request_id_and_keeps_the_correlation_id() {

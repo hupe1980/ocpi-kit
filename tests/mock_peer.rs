@@ -12,6 +12,7 @@ use ocpi_kit::testkit::{sample, test_cpo, test_msp, test_token};
 use ocpi_kit::transport::{OcpiError, PageQuery, Quirks, StatusCode};
 use ocpi_kit::types::{Url, Validate};
 use ocpi_kit::v2_3_0::locations::Location;
+use ocpi_kit::v2_3_0::types::Role;
 use ocpi_kit::v2_3_0::versions::{Endpoint, Version, VersionDetails};
 use ocpi_kit::{InterfaceRole, ModuleId, VersionNumber};
 use wiremock::matchers::{header, method, path, query_param};
@@ -38,7 +39,7 @@ fn locations_peer(server: &MockServer) -> Peer {
     Peer::builder(VersionNumber::V2_3_0, test_token("c"))
         .versions_url(base(server).join("versions"))
         .endpoint(ModuleId::Locations, InterfaceRole::Sender, base(server).join("locations"))
-        .party(test_msp())
+        .role(test_msp(), Role::Emsp)
         .build()
 }
 
@@ -513,13 +514,84 @@ async fn a_write_is_never_retried() {
     let peer = Peer::builder(VersionNumber::V2_3_0, test_token("c"))
         .versions_url(base(&server).join("versions"))
         .endpoint(ModuleId::Locations, InterfaceRole::Receiver, base(&server).join("locations"))
-        .party(test_msp())
+        .role(test_msp(), Role::Emsp)
         .build();
 
     let location = sample::location("LOC1").expect("valid sample");
     let result = c.peer(&peer, test_msp()).locations_receiver().put_location(&test_cpo(), &location).await;
     assert!(result.is_err(), "the 503 surfaces");
     // `expect(1)` on the mock asserts the single attempt when the server is dropped.
+}
+
+#[tokio::test]
+async fn a_get_answered_429_is_retried_no_sooner_than_retry_after() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/locations"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/locations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(envelope(serde_json::json!([]))))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let c = client();
+    let peer = locations_peer(&server);
+    let started = std::time::Instant::now();
+    let mut stream = c.peer(&peer, test_msp()).locations().list(PageQuery::new()).expect("implemented");
+    assert!(stream.next().await.expect("the retry succeeds").is_none());
+    assert!(started.elapsed() >= std::time::Duration::from_secs(1), "waited {:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn a_get_asked_to_wait_longer_than_the_policy_allows_is_not_retried() {
+    let server = MockServer::start().await;
+    // A year: a hostile hint must not park the client.
+    Mock::given(method("GET"))
+        .and(path("/locations"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "31536000"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let c = client();
+    let peer = locations_peer(&server);
+    let mut stream = c.peer(&peer, test_msp()).locations().list(PageQuery::new()).expect("implemented");
+    let error = stream.next().await.unwrap_err();
+    assert!(
+        matches!(error, OcpiError::TooManyRequests { retry_after: Some(d) } if d.as_secs() == 31_536_000),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_write_answered_429_is_sent_once_and_reports_the_hint() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let c = client();
+    let peer = Peer::builder(VersionNumber::V2_3_0, test_token("c"))
+        .endpoint(ModuleId::Locations, InterfaceRole::Receiver, base(&server).join("locations"))
+        .role(test_msp(), Role::Emsp)
+        .build();
+    let location = sample::location("LOC1").expect("valid sample");
+    let error = c
+        .peer(&peer, test_msp())
+        .locations_receiver()
+        .put_location(&test_cpo(), &location)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, OcpiError::TooManyRequests { retry_after: Some(d) } if d.is_zero()), "{error:?}");
+    assert!(error.is_transient() && error.was_answered());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -624,7 +696,7 @@ async fn a_redirected_write_is_not_followed() {
     let peer = Peer::builder(VersionNumber::V2_3_0, test_token("c"))
         .versions_url(base(&server).join("versions"))
         .endpoint(ModuleId::Locations, InterfaceRole::Receiver, base(&server).join("locations"))
-        .party(test_msp())
+        .role(test_msp(), Role::Emsp)
         .build();
     let location = sample::location("LOC1").expect("valid sample");
     let error = client()

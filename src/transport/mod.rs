@@ -7,8 +7,8 @@
 //!
 //! # The rules this layer exists to enforce
 //!
-//! * **HTTP status codes are almost never how OCPI reports a problem.** Only five situations get
-//!   an HTTP error; everything else is `200 OK` with a four-digit code in the body. See
+//! * **HTTP status codes are almost never how OCPI reports a problem.** Only HTTP-layer errors
+//!   get an HTTP status; everything else is `200 OK` with a four-digit code in the body. See
 //!   [`OcpiError::http_status`].
 //! * **A hub renews `X-Request-ID` and preserves `X-Correlation-ID`.** [`RequestIds::forwarded`].
 //! * **Routing headers belong on functional modules only.** [`RoutingHeaders::applies_to`].
@@ -31,8 +31,12 @@ mod status;
 
 pub use auth::{CredentialsToken, InvalidToken, TOKEN_PREFIX, TokenRole};
 pub use endpoints::{ReceiverEndpoint, SenderEndpoint};
+#[cfg(feature = "server")]
+pub(crate) use envelope::retry_after_secs;
 pub use envelope::{OcpiError, OcpiResponse};
-pub use headers::{RequestIds, header_party, header_str, header_u64, link_next, parse_link_next};
+pub use headers::{
+    RequestIds, header_party, header_str, header_u64, link_next, parse_link_next, parse_retry_after,
+};
 pub use pagination::{CrawlAdjustment, Page, PageMeta, PageQuery, crawl_adjustment};
 pub use patch::{Patch, PatchFallback, merge, patch_fallback};
 pub use quirks::Quirks;

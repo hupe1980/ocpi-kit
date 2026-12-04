@@ -28,12 +28,12 @@ pub struct OcpiResponse<T> {
 
 This is the rule that OCPI implementations get wrong most often:
 
-> Only five situations get an HTTP error status. Everything that reached the OCPI layer is
+> Only HTTP-layer errors get an HTTP error status. Everything that reached the OCPI layer is
 > `200 OK` with a four-digit code in the body.
 
-A `2001 Invalid or missing parameters` is a **200**. A `2003 Unknown Location` is a **200**. An
-authentication failure is a real 401, and an unroutable request is a real 404, and that is nearly
-the whole list. `OcpiError::http_status()` encodes the complete rule, so the mapping happens once
+A `2001 Invalid or missing parameters` is a **200**. A `2003 Unknown Location` is a **200**. Malformed
+JSON is a 400, an authentication failure a 401, a missing resource a 404, a credentials call in the
+wrong state a 405, and a rate limit a 429 with `Retry-After` — that is the whole list. `OcpiError::http_status()` encodes the complete rule, so the mapping happens once
 and correctly rather than at every handler.
 
 `StatusClass` groups the codes the way the specification does: `1xxx` success, `2xxx` client error,

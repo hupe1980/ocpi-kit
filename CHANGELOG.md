@@ -4,6 +4,49 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] — 2026-12-04
+
+Every party keeps its role, and a server can say "not now". Both from downstream requests.
+
+### Added
+
+- **`PartyRole`** (`v2_3_0::credentials`): a party in one role, what the credentials handshake
+  declares. `Credentials::party_roles`, `CredentialsRole::party_role`.
+- **`holds(&party, role)`** on `client::Peer`, `server::AuthenticatedPeer` and
+  `hub::ConnectedPlatform`, so a handler serving a module to one role — the Tokens Sender answers a
+  CPO — asks `context.requester_holds(Role::Cpo)` instead of keeping its own copy.
+  `AuthenticatedPeer::from_credentials` builds a token-store entry from a received `Credentials`.
+- **`OcpiError::TooManyRequests { retry_after }`**: HTTP `429` with `Retry-After` (whole seconds,
+  rounded up) and the OCPI envelope (`2000`). The client maps a `429` to it, reading `Retry-After`
+  as seconds or an HTTP date (`transport::parse_retry_after`); it is transient and answered. A hub
+  relays it unchanged.
+
+### Security
+
+- **A redirect to a deeply nested `blob:` URL could crash the client** (RUSTSEC-2026-0592 in `url`):
+  the egress guard computed the target's origin, which recursed once per `blob:` prefix. Redirects
+  to anything but `http`/`https` are now refused before an origin is computed, and `url` is
+  required at 2.5.9 or later. `pin-project-lite` moved off a yanked release.
+
+### Fixed
+
+- A peer speaking for one party in two roles (`CPO NL/TNM` + `EMSP NL/TNM`) now has a
+  `default_party`; requests to it went out without `OCPI-to-*` headers.
+- A hub queried such a party twice in a GET All, and could broadcast to it twice.
+- A `GET` retry after a `429` waits at least `Retry-After`, and is not retried when that exceeds
+  `RetryPolicy::max_delay`; the hint used to be discarded.
+
+### Changed — breaking
+
+- `Peer::parties()` returns each party once, as an iterator; `Peer::roles()` has the roles.
+  `PeerBuilder::party(p)` → `PeerBuilder::role(p, role)`.
+- `PeerState::Registered { parties }` → `{ roles: Vec<PartyRole> }`.
+- `AuthenticatedPeer { parties }` → `{ roles: Vec<PartyRole> }`; `parties()` lists them.
+- `ConnectedPlatform` loses `parties` (its `peer` holds the roles) and `role_of` (use `holds`);
+  `RoutingTable::client_info()` returns `(PartyRole, ConnectionStatus)`.
+- `testkit::registered_peer` / `bootstrap_peer` take `Vec<PartyRole>`.
+- A peer's `429` is `TooManyRequests`, no longer `Status { code: 429 }`.
+
 ## [0.5.0] — 2026-11-20
 
 An SSRF hole in the client's redirect handling, numbers that stopped decoding when another crate
@@ -363,7 +406,8 @@ extract the specification's own examples into the round-trip suite.
 
 Name reservation. No functionality.
 
-[0.5.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.4.0...HEAD
+[0.6.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.1.0...v0.2.0

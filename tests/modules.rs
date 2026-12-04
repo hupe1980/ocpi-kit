@@ -30,6 +30,7 @@ use ocpi_kit::v2_3_0::charging_profiles::{
     ClearProfileResult, SetChargingProfile,
 };
 use ocpi_kit::v2_3_0::commands::{CommandResult, CommandResultType};
+use ocpi_kit::v2_3_0::credentials::PartyRole;
 use ocpi_kit::v2_3_0::hub_client_info::{ClientInfo, ConnectionStatus};
 use ocpi_kit::v2_3_0::payments::{CaptureStatusCode, FinancialAdviceConfirmation, Terminal};
 use ocpi_kit::v2_3_0::types::{Price, Role};
@@ -348,7 +349,7 @@ async fn start() -> Running {
         AuthenticatedPeer {
             peer_id: "peer".to_owned(),
             role: ocpi_kit::transport::TokenRole::C,
-            parties: vec![test_msp()],
+            roles: vec![PartyRole::new(test_msp(), Role::Emsp)],
             version: VersionNumber::V2_3_0,
         },
     );
@@ -379,7 +380,7 @@ fn peer_at(base: &Url) -> Peer {
     let receiver = |module: ModuleId, path: &str| (module, base.join("receiver").join(path));
     let mut builder = Peer::builder(VersionNumber::V2_3_0, test_token("c"))
         .versions_url(base.join("versions"))
-        .party(test_cpo());
+        .role(test_cpo(), Role::Cpo);
     for (module, url) in [
         (ModuleId::ChargingProfiles, base.join("chargingprofiles")),
         (ModuleId::Payments, base.join("payments")),
@@ -748,7 +749,7 @@ async fn a_missing_interface_is_reported_before_a_request_is_made() {
     let client = client();
     let bare = Peer::builder(VersionNumber::V2_3_0, test_token("c"))
         .versions_url(server.base.join("versions"))
-        .party(test_cpo())
+        .role(test_cpo(), Role::Cpo)
         .build();
     let error = client
         .peer(&bare, test_msp())
