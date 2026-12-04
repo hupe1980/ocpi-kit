@@ -599,7 +599,7 @@ pub struct AdditionalGeoLocation {
 }
 
 impl AdditionalGeoLocation {
-    /// A named point from two coordinate strings, without a name.
+    /// A point from two coordinate strings, with no `name`.
     ///
     /// # Errors
     ///
