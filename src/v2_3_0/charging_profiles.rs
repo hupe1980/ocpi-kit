@@ -132,6 +132,14 @@ pub struct ChargingProfileResult {
     pub extensions: Extensions,
 }
 
+impl ChargingProfileResult {
+    /// A result with no extensions.
+    #[must_use]
+    pub fn new(result: ChargingProfileResultType) -> Self {
+        Self { result, extensions: Extensions::new() }
+    }
+}
+
 impl Validate for ChargingProfileResult {
     fn validate_in(&self, v: &mut Validator) {
         validate_fields!(self, v, result);
@@ -149,6 +157,14 @@ pub struct ClearProfileResult {
     /// Undocumented JSON fields, preserved verbatim.
     #[serde(flatten, default, skip_serializing_if = "Extensions::is_empty")]
     pub extensions: Extensions,
+}
+
+impl ClearProfileResult {
+    /// A result with no extensions.
+    #[must_use]
+    pub fn new(result: ChargingProfileResultType) -> Self {
+        Self { result, extensions: Extensions::new() }
+    }
 }
 
 impl Validate for ClearProfileResult {

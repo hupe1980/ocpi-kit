@@ -293,6 +293,14 @@ pub struct CommandResult {
     pub extensions: Extensions,
 }
 
+impl CommandResult {
+    /// A result with no message.
+    #[must_use]
+    pub fn new(result: CommandResultType) -> Self {
+        Self { result, message: Vec::new(), extensions: Extensions::new() }
+    }
+}
+
 impl Validate for CommandResult {
     fn validate_in(&self, v: &mut Validator) {
         validate_fields!(self, v, result, message);

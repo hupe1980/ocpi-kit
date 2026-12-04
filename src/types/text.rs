@@ -32,11 +32,13 @@ pub struct InvalidString {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "v2_3_0"), allow(dead_code))] // `Format` is built by the 2.3.0 model
 enum Reason {
     TooLong { len: usize, max: usize },
     WrongLength { len: usize, expected: usize },
     NonPrintable { at: usize, ch: char },
     NonAscii { at: usize, ch: char },
+    Format { expected: &'static str },
 }
 
 impl InvalidString {
@@ -49,6 +51,12 @@ impl InvalidString {
     /// reporting nothing.
     pub(crate) const fn wrong_length(len: usize, expected: usize, kind: StringKind) -> Self {
         Self { kind, reason: Reason::WrongLength { len, expected } }
+    }
+
+    /// For a field the specification gives a pattern, such as a coordinate.
+    #[cfg(feature = "v2_3_0")]
+    pub(crate) const fn format(expected: &'static str, kind: StringKind) -> Self {
+        Self { kind, reason: Reason::Format { expected } }
     }
 
     /// Whether the string was rejected only because it was too long.
@@ -82,6 +90,7 @@ impl fmt::Display for InvalidString {
             Reason::NonAscii { at, ch } => {
                 write!(f, "{name} must contain only ASCII, found U+{:04X} at index {at}", ch as u32)
             }
+            Reason::Format { expected } => write!(f, "{name} must match {expected}"),
         }
     }
 }

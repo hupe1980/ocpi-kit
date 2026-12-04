@@ -11,8 +11,8 @@ use crate::ocpi_lenient_enum;
 use crate::ocpi_open_enum;
 use crate::types::validate_fields;
 use crate::types::{
-    CiString, CiText, CountryCode, DateTime, DisplayText, EvseId, Extensions, LocalTime, Number, OcpiString,
-    PartyId, PartyRef, Url, Validate, Validator, ViolationCode,
+    CiString, CiText, CountryCode, DateTime, DisplayText, EvseId, Extensions, InvalidString, LocalTime,
+    Number, OcpiString, PartyId, PartyRef, StringKind, Url, Validate, Validator, ViolationCode,
 };
 
 use super::tokens::TokenType;
@@ -598,6 +598,29 @@ pub struct AdditionalGeoLocation {
     pub extensions: Extensions,
 }
 
+impl AdditionalGeoLocation {
+    /// A named point from two coordinate strings, without a name.
+    ///
+    /// # Errors
+    ///
+    /// As [`GeoLocation::new`].
+    pub fn new(latitude: impl Into<String>, longitude: impl Into<String>) -> Result<Self, InvalidString> {
+        let GeoLocation { latitude, longitude, extensions } = GeoLocation::new(latitude, longitude)?;
+        Ok(Self { latitude, longitude, name: None, extensions })
+    }
+
+    /// A point from two decimals, written in the specification's format. See
+    /// [`GeoLocation::from_decimal`].
+    ///
+    /// # Errors
+    ///
+    /// As [`GeoLocation::from_decimal`].
+    pub fn from_decimal(latitude: Number, longitude: Number) -> Result<Self, InvalidString> {
+        let GeoLocation { latitude, longitude, extensions } = GeoLocation::from_decimal(latitude, longitude)?;
+        Ok(Self { latitude, longitude, name: None, extensions })
+    }
+}
+
 impl Validate for AdditionalGeoLocation {
     fn validate_in(&self, v: &mut Validator) {
         validate_fields!(self, v, latitude, longitude, name);
@@ -629,20 +652,66 @@ pub struct GeoLocation {
 }
 
 impl GeoLocation {
-    /// Creates a geo location from two coordinate strings.
+    /// Creates a geo location from two coordinate strings in the specification's format:
+    /// `-?[0-9]{1,2}\.[0-9]{5,7}` and `-?[0-9]{1,3}\.[0-9]{5,7}`.
+    ///
+    /// ```
+    /// # use ocpi_kit::v2_3_0::locations::GeoLocation;
+    /// assert!(GeoLocation::new("52.52000", "13.40000").is_ok());
+    /// assert!(GeoLocation::new("52.52", "13.40000").is_err(), "five decimals at least");
+    /// ```
     ///
     /// # Errors
     ///
-    /// Returns [`crate::types::InvalidString`] if either value is too long or not printable.
-    pub fn new(
-        latitude: impl Into<String>,
-        longitude: impl Into<String>,
-    ) -> Result<Self, crate::types::InvalidString> {
+    /// Returns [`InvalidString`] naming the pattern a value does not match, or when it matches
+    /// but exceeds the field's length (the pattern allows `-179.1234567`; `string(11)` does not).
+    pub fn new(latitude: impl Into<String>, longitude: impl Into<String>) -> Result<Self, InvalidString> {
+        let (latitude, longitude) = (latitude.into(), longitude.into());
+        for (value, max_int_digits) in [(&latitude, 2), (&longitude, 3)] {
+            if let Err(pattern) = coordinate_format(value, max_int_digits) {
+                return Err(InvalidString::format(pattern, StringKind::Utf8));
+            }
+        }
         Ok(Self {
             latitude: OcpiString::new(latitude)?,
             longitude: OcpiString::new(longitude)?,
             extensions: Extensions::new(),
         })
+    }
+
+    /// Creates a geo location from two decimals, written in the specification's format: padded
+    /// to five decimals (*"a minimum … approximately 1 meter precision"*), rounded to seven, or
+    /// to six where seven would not fit the field's length (`-89.1234567`, `-179.1234567`).
+    ///
+    /// ```
+    /// # use ocpi_kit::types::Number;
+    /// # use ocpi_kit::v2_3_0::locations::GeoLocation;
+    /// let geo = GeoLocation::from_decimal("52.52".parse::<Number>()?, "13.4".parse::<Number>()?)?;
+    /// assert_eq!((geo.latitude.as_str(), geo.longitude.as_str()), ("52.52000", "13.40000"));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidString`] when a value has too many integer digits for the pattern.
+    pub fn from_decimal(latitude: Number, longitude: Number) -> Result<Self, InvalidString> {
+        // The patterns allow one character more than the fields' lengths (`string(10)` and
+        // `string(11)`), so a negative value with the most integer digits keeps six decimals.
+        let write = |n: Number, max_len: usize| {
+            let mut dp = 7;
+            loop {
+                let mut d = n.round_dp(dp).get();
+                if d.scale() < 5 {
+                    d.rescale(5);
+                }
+                let text = d.to_string();
+                if text.len() <= max_len || dp == 5 {
+                    break text;
+                }
+                dp -= 1;
+            }
+        };
+        Self::new(write(latitude, 10), write(longitude, 11))
     }
 
     /// The latitude as an exact decimal, if it parses.
@@ -666,28 +735,29 @@ impl Validate for GeoLocation {
     }
 }
 
-/// Checks the coordinate regex the spec gives: `-?[0-9]{1,N}\.[0-9]{5,7}`.
-fn check_coordinate(v: &mut Validator, field: &str, value: &str, max_int_digits: usize) {
+/// The coordinate patterns the specification gives, by the number of integer digits allowed.
+const LATITUDE_FORMAT: &str = r"the latitude format -?[0-9]{1,2}\.[0-9]{5,7}";
+const LONGITUDE_FORMAT: &str = r"the longitude format -?[0-9]{1,3}\.[0-9]{5,7}";
+
+/// Checks `-?[0-9]{1,N}\.[0-9]{5,7}`; on failure, names the pattern.
+fn coordinate_format(value: &str, max_int_digits: usize) -> Result<(), &'static str> {
     let body = value.strip_prefix('-').unwrap_or(value);
-    let ok = match body.split_once('.') {
-        Some((int, frac)) => {
-            !int.is_empty()
-                && int.len() <= max_int_digits
-                && int.bytes().all(|b| b.is_ascii_digit())
-                && (5..=7).contains(&frac.len())
-                && frac.bytes().all(|b| b.is_ascii_digit())
-        }
-        None => false,
-    };
-    if !ok {
-        v.report_at(
-            field,
-            ViolationCode::IllegalCharacter,
-            format!(
-                "{value:?} does not match the OCPI coordinate format \
-                 -?[0-9]{{1,{max_int_digits}}}.[0-9]{{5,7}}"
-            ),
-        );
+    let ok = body.split_once('.').is_some_and(|(int, frac)| {
+        (1..=max_int_digits).contains(&int.len())
+            && int.bytes().all(|b| b.is_ascii_digit())
+            && (5..=7).contains(&frac.len())
+            && frac.bytes().all(|b| b.is_ascii_digit())
+    });
+    match (ok, max_int_digits) {
+        (true, _) => Ok(()),
+        (false, 2) => Err(LATITUDE_FORMAT),
+        (false, _) => Err(LONGITUDE_FORMAT),
+    }
+}
+
+fn check_coordinate(v: &mut Validator, field: &str, value: &str, max_int_digits: usize) {
+    if let Err(pattern) = coordinate_format(value, max_int_digits) {
+        v.report_at(field, ViolationCode::IllegalCharacter, format!("{value:?} does not match {pattern}"));
     }
 }
 
@@ -1582,6 +1652,47 @@ mod tests {
             };
             assert!(g.validate().is_err(), "{lat}/{lon} should be reported");
         }
+    }
+
+    #[test]
+    fn a_coordinate_is_refused_where_it_is_built_naming_the_format() {
+        let error = GeoLocation::new("52.52", "13.40000").unwrap_err();
+        assert!(error.to_string().contains(r"-?[0-9]{1,2}\.[0-9]{5,7}"), "{error}");
+        assert!(GeoLocation::new("52.52000", "13.4").unwrap_err().to_string().contains("longitude"));
+        assert!(GeoLocation::new("152.52000", "13.40000").is_err(), "three integer digits in a latitude");
+        assert!(GeoLocation::new("-52.520000", "-180.000000").is_ok());
+        assert!(
+            GeoLocation::new("52.52000", "-180.0000000").is_err(),
+            "matches the pattern, over string(11)"
+        );
+        assert!(AdditionalGeoLocation::new("52.5", "13.40000").is_err());
+    }
+
+    #[test]
+    fn a_decimal_coordinate_is_written_in_the_specification_format() {
+        let n = |s: &str| s.parse::<Number>().unwrap();
+        let geo = GeoLocation::from_decimal(n("52.52"), n("13.4")).unwrap();
+        assert_eq!((geo.latitude.as_str(), geo.longitude.as_str()), ("52.52000", "13.40000"));
+        assert!(geo.validate().is_ok());
+        let geo = GeoLocation::from_decimal(n("-0.5"), n("180")).unwrap();
+        assert_eq!((geo.latitude.as_str(), geo.longitude.as_str()), ("-0.50000", "180.00000"));
+        let geo = GeoLocation::from_decimal(n("50.123456789"), n("4.00000005")).unwrap();
+        assert_eq!(
+            (geo.latitude.as_str(), geo.longitude.as_str()),
+            ("50.1234568", "4.0000001"),
+            "rounded to seven"
+        );
+        let geo = GeoLocation::from_decimal(n("-52.123456789"), n("-179.123456789")).unwrap();
+        assert_eq!(
+            (geo.latitude.as_str(), geo.longitude.as_str()),
+            ("-52.123457", "-179.123457"),
+            "six where seven would not fit"
+        );
+        assert!(geo.validate().is_ok());
+        assert!(GeoLocation::from_decimal(n("100"), n("0")).is_err());
+        assert!(GeoLocation::from_decimal(n("0"), n("1000")).is_err());
+        let named = AdditionalGeoLocation::from_decimal(n("52.52"), n("13.4")).unwrap();
+        assert!(named.validate().is_ok() && named.name.is_none());
     }
 
     #[test]

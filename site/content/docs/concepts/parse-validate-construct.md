@@ -81,6 +81,8 @@ When *you* build an object, the crate stops you from making a bad one. Construct
 let party = PartyRef::new("NL", "TNM")?;   // checks the country code and party id
 let url = Url::new("https://…")?;          // checks the scheme and the policy
 let token = CredentialsToken::new("…")?;   // checks it is usable
+let geo = GeoLocation::new("52.52000", "13.40000")?;  // checks the spec's coordinate pattern
+let geo = GeoLocation::from_decimal(lat, lon)?;       // writes 52.52 as "52.52000"
 ```
 
 `From<&str>` is deliberately the *lenient* path — it exists so builders can take `"NL"` without
