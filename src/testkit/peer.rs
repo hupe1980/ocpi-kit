@@ -43,6 +43,7 @@ use crate::transport::{OcpiError, Page, PageQuery, Patch, StatusCode};
 use crate::types::{PartyRef, Url};
 use crate::v2_3_0::cdrs::Cdr;
 use crate::v2_3_0::credentials::Credentials;
+use crate::v2_3_0::credentials::PartyRole;
 use crate::v2_3_0::locations::{Connector, Evse, Location};
 use crate::v2_3_0::sessions::{ChargingPreferences, ChargingPreferencesResponse, Session};
 use crate::v2_3_0::tariffs::Tariff;
@@ -137,12 +138,16 @@ impl MockPeer {
 
     /// A token store that accepts [`test_token("c")`](super::test_token) as this peer's partner.
     ///
-    /// The partner is given the *opposite* role's party, so the router's ownership check behaves
+    /// The partner is given the *opposite* role and its party, so the router's ownership check behaves
     /// the way it would in a real deployment: a partner may write under its own party and no
     /// other.
     #[must_use]
     pub fn token_store(&self) -> Arc<InMemoryTokenStore> {
-        let partner = if self.role == Role::Cpo { super::test_msp() } else { super::test_cpo() };
+        let partner = if self.role == Role::Cpo {
+            PartyRole::new(super::test_msp(), Role::Emsp)
+        } else {
+            PartyRole::new(super::test_cpo(), Role::Cpo)
+        };
         let store = Arc::new(InMemoryTokenStore::new());
         store.insert(super::test_token("c"), super::registered_peer("partner", vec![partner.clone()]));
         store.insert(super::test_token("a"), super::bootstrap_peer("bootstrap", vec![partner]));

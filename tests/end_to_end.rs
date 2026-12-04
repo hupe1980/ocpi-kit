@@ -17,8 +17,10 @@ use ocpi_kit::server::{
 use ocpi_kit::testkit::{InMemoryLocations, sample, test_cpo, test_msp, test_token};
 use ocpi_kit::transport::{CredentialsToken, OcpiError, Page, PageQuery, Patch, StatusCode};
 use ocpi_kit::types::{PartyRef, Url, Validate};
+use ocpi_kit::v2_3_0::credentials::PartyRole;
 use ocpi_kit::v2_3_0::locations::Location;
 use ocpi_kit::v2_3_0::tokens::{AllowedType, AuthorizationInfo, LocationReferences, Token, TokenType};
+use ocpi_kit::v2_3_0::types::Role;
 use ocpi_kit::{InterfaceRole, ModuleId, VersionNumber};
 
 // ---------------------------------------------------------------------------------------------
@@ -242,7 +244,7 @@ async fn start(page_size: usize, locations: usize) -> (Running, Arc<Cpo>) {
         AuthenticatedPeer {
             peer_id: "msp".to_owned(),
             role: ocpi_kit::transport::TokenRole::C,
-            parties: vec![test_msp()],
+            roles: vec![PartyRole::new(test_msp(), Role::Emsp)],
             version: VersionNumber::V2_3_0,
         },
     );
@@ -251,7 +253,7 @@ async fn start(page_size: usize, locations: usize) -> (Running, Arc<Cpo>) {
         AuthenticatedPeer {
             peer_id: "bootstrap".to_owned(),
             role: ocpi_kit::transport::TokenRole::A,
-            parties: vec![test_msp()],
+            roles: vec![PartyRole::new(test_msp(), Role::Emsp)],
             version: VersionNumber::V2_3_0,
         },
     );
@@ -286,7 +288,7 @@ fn peer_at(base: &Url, token: CredentialsToken) -> Peer {
             base.join("receiver").join("locations"),
         )
         .endpoint(ModuleId::Tokens, InterfaceRole::Sender, base.join("tokens"))
-        .party(test_cpo())
+        .role(test_cpo(), Role::Cpo)
         .build()
 }
 
@@ -788,4 +790,124 @@ async fn the_conformance_runner_catches_an_unauthenticated_read() {
     for check in auth {
         assert_eq!(check.outcome, Outcome::Pass, "{}: {}", check.id, check.detail);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Roles and backpressure: a Tokens Sender that answers CPOs only, and only so often
+// ---------------------------------------------------------------------------------------------
+
+/// Answers real-time authorizations for a party registered as a CPO, and answers `429` for the
+/// token `"busy"`, as a per-partner rate limit would.
+struct GatedMsp;
+
+impl TokensSender for GatedMsp {
+    async fn list(&self, _query: PageQuery, _context: RequestContext) -> Handled<Page<Token>> {
+        Ok(Page::single(Vec::new()))
+    }
+
+    async fn authorize(
+        &self,
+        token_uid: String,
+        _token_type: Option<TokenType>,
+        _location: Option<LocationReferences>,
+        context: RequestContext,
+    ) -> Handled<AuthorizationInfo> {
+        // The routing header says who is asking; the registration says what they may be.
+        if !context.requester_holds(Role::Cpo) {
+            return Err(OcpiError::Remote {
+                status_code: StatusCode::CLIENT_ERROR,
+                status_message: Some("Tokens are served to CPOs".into()),
+            });
+        }
+        if token_uid == "busy" {
+            return Err(OcpiError::TooManyRequests { retry_after: Some(std::time::Duration::from_secs(3)) });
+        }
+        Ok(AuthorizationInfo::builder()
+            .allowed(AllowedType::Allowed)
+            .token(sample::token(&token_uid).expect("valid sample"))
+            .build())
+    }
+}
+
+async fn start_gated() -> Url {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("can bind");
+    let base = Url::new(format!("http://127.0.0.1:{}", listener.local_addr().expect("bound").port()))
+        .expect("valid URL");
+    let tokens = Arc::new(InMemoryTokenStore::new());
+    // NL/TNM is CPO and eMSP at once; DE/ABC is only an eMSP.
+    let credentials = ocpi_kit::v2_3_0::credentials::Credentials::builder()
+        .token("token-c")
+        .url(Url::new("https://tnm.example.com/ocpi/versions").expect("valid URL"))
+        .roles(
+            [Role::Cpo, Role::Emsp]
+                .map(|role| {
+                    ocpi_kit::v2_3_0::credentials::CredentialsRole::builder()
+                        .role(role)
+                        .business_details(
+                            ocpi_kit::v2_3_0::locations::BusinessDetails::builder().name("TNM").build(),
+                        )
+                        .party_id("TNM")
+                        .country_code("NL")
+                        .build()
+                })
+                .to_vec(),
+        )
+        .build();
+    tokens.insert(
+        test_token("c"),
+        AuthenticatedPeer::from_credentials(
+            "tnm",
+            ocpi_kit::transport::TokenRole::C,
+            VersionNumber::V2_3_0,
+            &credentials,
+        ),
+    );
+    tokens.insert(
+        test_token("m"),
+        ocpi_kit::testkit::registered_peer("abc", vec![PartyRole::new(test_msp(), Role::Emsp)]),
+    );
+    let app = OcpiRouter::new(VersionNumber::V2_3_0, base.clone(), tokens).tokens_sender(GatedMsp).build();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    base
+}
+
+fn tokens_peer(base: &Url, token: CredentialsToken) -> Peer {
+    Peer::builder(VersionNumber::V2_3_0, token)
+        .endpoint(ModuleId::Tokens, InterfaceRole::Sender, base.join("tokens"))
+        .role(test_msp(), Role::Emsp)
+        .build()
+}
+
+#[tokio::test]
+async fn a_handler_serves_only_the_role_the_registration_holds() {
+    let base = start_gated().await;
+    let client = client();
+
+    let cpo = tokens_peer(&base, test_token("c"));
+    let info = client.peer(&cpo, test_cpo()).tokens().authorize("012345678", None, None).await;
+    assert_eq!(info.expect("NL/TNM is registered as a CPO").allowed, AllowedType::Allowed);
+
+    // DE/ABC is registered only as an eMSP; naming a CPO in OCPI-from-* does not make it one.
+    let msp = tokens_peer(&base, test_token("m"));
+    for from in [test_cpo(), test_msp()] {
+        let error = client.peer(&msp, from).tokens().authorize("012345678", None, None).await.unwrap_err();
+        assert_eq!(error.status_code(), StatusCode::CLIENT_ERROR, "{error}");
+    }
+}
+
+#[tokio::test]
+async fn a_handlers_429_reaches_the_client_with_its_retry_hint() {
+    let base = start_gated().await;
+    let client = client();
+    let cpo = tokens_peer(&base, test_token("c"));
+
+    let error = client.peer(&cpo, test_cpo()).tokens().authorize("busy", None, None).await.unwrap_err();
+    assert!(
+        matches!(error, OcpiError::TooManyRequests { retry_after: Some(d) } if d.as_secs() == 3),
+        "{error:?}"
+    );
+    assert_eq!(error.http_status(), 429);
+    assert!(error.is_transient() && error.was_answered());
 }

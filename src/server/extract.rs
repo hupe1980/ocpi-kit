@@ -44,6 +44,25 @@ impl RequestContext {
     pub fn from_party(&self) -> Option<&PartyRef> {
         self.routing.as_ref().map(|r| &r.from)
     }
+
+    /// Whether the party asking holds `role`, by the authenticated platform's registration.
+    ///
+    /// The party asking is the one in `OCPI-from-*`; without routing headers it is the platform
+    /// itself, and any of its parties will do. Either way the answer comes from the credentials
+    /// handshake, so a header can only narrow it, never grant a role:
+    ///
+    /// ```text
+    /// if !context.requester_holds(Role::Cpo) {
+    ///     return Err(OcpiError::Remote { status_code: StatusCode::CLIENT_ERROR, status_message: None });
+    /// }
+    /// ```
+    #[must_use]
+    pub fn requester_holds(&self, role: crate::v2_3_0::types::Role) -> bool {
+        match self.from_party() {
+            Some(party) => self.peer.holds(party, role),
+            None => self.peer.roles.iter().any(|r| r.role == role),
+        }
+    }
 }
 
 /// Extracts and authenticates the credentials token.

@@ -29,7 +29,7 @@
 //!
 //! # What the router takes care of
 //!
-//! * **The status code rules.** Only five situations get an HTTP error status; everything that
+//! * **The status code rules.** Only HTTP-layer errors get an HTTP error status; everything that
 //!   reached the OCPI layer is a `200 OK` with a four-digit code in the body. A handler returns
 //!   [`OcpiError`](crate::transport::OcpiError) and the mapping happens once, correctly.
 //! * **Authentication, and the `CREDENTIALS_TOKEN_A` scope.** A bootstrap token used on any

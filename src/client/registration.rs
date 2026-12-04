@@ -32,8 +32,8 @@ use http::Method;
 
 use crate::convert::wire::ObjectKind;
 use crate::transport::{CredentialsToken, OcpiError, OcpiRequest, Quirks};
-use crate::types::{PartyRef, Url};
-use crate::v2_3_0::credentials::Credentials;
+use crate::types::Url;
+use crate::v2_3_0::credentials::{Credentials, PartyRole};
 use crate::v2_3_0::versions::{Version, VersionDetails};
 use crate::{InterfaceRole, ModuleId, VersionNumber};
 
@@ -359,8 +359,8 @@ fn peer_from(
         .versions_url(versions_url)
         .endpoints_from(details)
         .quirks(quirks);
-    for party in theirs.parties() {
-        builder = builder.party(party);
+    for PartyRole { party, role } in theirs.party_roles() {
+        builder = builder.role(party, role);
     }
     if let Some(hub) = theirs.hub_party() {
         builder = builder.hub(hub);
@@ -394,8 +394,9 @@ pub enum PeerState {
         our_token_for_them: CredentialsToken,
         /// The token the peer uses to call this party (`CREDENTIALS_TOKEN_B` for the Sender).
         their_token_for_us: CredentialsToken,
-        /// The parties the peer speaks for.
-        parties: Vec<PartyRef>,
+        /// The parties the peer speaks for and the role each fills; rebuild the
+        /// [`Peer`] with [`PeerBuilder::role`](super::PeerBuilder::role).
+        roles: Vec<PartyRole>,
     },
     /// A `DELETE` on the credentials module ended the connection.
     ///
@@ -453,7 +454,10 @@ mod tests {
             version: VersionNumber::V2_3_0,
             our_token_for_them: token("C"),
             their_token_for_us: token("B"),
-            parties: vec![PartyRef::new("NL", "TNM").unwrap()],
+            roles: vec![PartyRole::new(
+                crate::types::PartyRef::new("NL", "TNM").unwrap(),
+                crate::v2_3_0::types::Role::Cpo,
+            )],
         };
         assert!(!registered.accepts_credentials_post(), "405 once registered");
         assert!(registered.accepts_credentials_put_or_delete());

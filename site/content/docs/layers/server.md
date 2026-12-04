@@ -26,14 +26,19 @@ implemented.
 
 ## What the router takes care of
 
-* **The status code rules.** Only five situations get an HTTP error status; everything that reached
-  the OCPI layer is a `200 OK` with a four-digit code in the body. A handler returns `OcpiError`
-  and the mapping happens once, correctly.
+* **The status code rules.** Only the HTTP-layer errors get an HTTP error status; everything that
+  reached the OCPI layer is a `200 OK` with a four-digit code in the body. A handler returns
+  `OcpiError` and the mapping happens once, correctly. A rate limit is `OcpiError::TooManyRequests`:
+  `429`, `Retry-After` rounded up to whole seconds, and the usual envelope with `2000`.
 * **Authentication and the `CREDENTIALS_TOKEN_A` scope.** A bootstrap token used on any module
   other than `credentials` and `versions` gets a 401, as the specification requires.
 * **Ownership of client-owned objects.** A platform writing under a `country_code`/`party_id` that
   is not one of its own roles gets a 404 — *"this way blocking client access to objects that do not
   belong to them"* — and your handler is never called.
+* **Who holds which role.** `context.peer` carries the roles from the handshake, so a module served
+  to one role asks `context.requester_holds(Role::Cpo)` — the `OCPI-from-*` party, checked against
+  the registration. Build the token-store entry with
+  `AuthenticatedPeer::from_credentials`. Roles come from the registration, never from a header.
 * **`X-Request-ID` and `X-Correlation-ID`.** Echoed on every response, generated when the peer
   forgot them.
 * **Version details.** `/versions` and the version-details endpoint are generated from exactly what

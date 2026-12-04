@@ -147,6 +147,14 @@ pub(crate) fn redirect_target(
     if hops >= MAX_REDIRECTS {
         return refuse(format!("more than {MAX_REDIRECTS} redirects"));
     }
+    // Before anything computes an origin: `blob:` origins recurse once per nesting level, so a
+    // peer's `Location` must not reach that code at all.
+    if !matches!(target.scheme(), "http" | "https") {
+        return refuse(format!(
+            "the peer redirected to a `{}:` URL; only http and https are followed",
+            target.scheme()
+        ));
+    }
     if !same_origin(current, &target) {
         return refuse(format!(
             "the redirect leaves the origin {}; if the peer has moved, register the new URL instead",
@@ -200,6 +208,20 @@ mod tests {
         hops: usize,
     ) -> Result<String, RedirectRefused> {
         redirect_target(&UrlPolicy::default(), &method, &u(from), location, hops).map(|u| u.to_string())
+    }
+
+    #[test]
+    fn a_redirect_to_a_deeply_nested_blob_url_is_refused_on_a_small_stack() {
+        // RUSTSEC-2026-0592: `Url::origin()` recursed once per `blob:` prefix. A peer's Location
+        // must be refused without computing one, here on a stack far smaller than the default.
+        let location = format!("{}https://example.com/", "blob:".repeat(10_000));
+        let refused = std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || follow(http::Method::GET, "https://cpo.example/ocpi/versions", &location, 0))
+            .unwrap()
+            .join()
+            .expect("no stack overflow");
+        assert!(refused.unwrap_err().reason.contains("only http and https"));
     }
 
     #[test]

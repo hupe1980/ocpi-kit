@@ -15,6 +15,8 @@ use std::sync::RwLock;
 use crate::ModuleId;
 use crate::transport::{CredentialsToken, OcpiError, TokenRole};
 use crate::types::PartyRef;
+use crate::v2_3_0::credentials::{Credentials, PartyRole};
+use crate::v2_3_0::types::Role;
 use crate::{InterfaceRole, VersionNumber};
 
 /// The party a request was authenticated as.
@@ -24,19 +26,70 @@ pub struct AuthenticatedPeer {
     pub peer_id: String,
     /// Which handshake token this is, which decides what it may address.
     pub role: TokenRole,
-    /// The parties this platform speaks for, from the `roles` of its credentials.
-    pub parties: Vec<PartyRef>,
+    /// The parties this platform speaks for and the role each fills, from the `roles` of its
+    /// credentials. Never from a request header.
+    pub roles: Vec<PartyRole>,
     /// The OCPI version the connection was registered with.
     pub version: VersionNumber,
 }
 
 impl AuthenticatedPeer {
-    /// Whether this platform speaks for `party`.
+    /// The platform that sent `credentials`, as a [`TokenStore`] should record it.
+    ///
+    /// The roles are taken from the credentials object, each `(party, role)` once.
+    #[must_use]
+    pub fn from_credentials(
+        peer_id: impl Into<String>,
+        token: TokenRole,
+        version: VersionNumber,
+        credentials: &Credentials,
+    ) -> Self {
+        let mut roles: Vec<PartyRole> = Vec::with_capacity(credentials.roles.len());
+        for role in credentials.party_roles() {
+            if !roles.contains(&role) {
+                roles.push(role);
+            }
+        }
+        Self { peer_id: peer_id.into(), role: token, roles, version }
+    }
+
+    /// Whether this platform holds `party` in `role`.
+    ///
+    /// The question a handler asks before serving a module to one role only — the Tokens Sender
+    /// answers a CPO:
+    ///
+    /// ```
+    /// # use ocpi_kit::server::AuthenticatedPeer;
+    /// # use ocpi_kit::types::PartyRef;
+    /// # use ocpi_kit::v2_3_0::credentials::PartyRole;
+    /// # use ocpi_kit::v2_3_0::types::Role;
+    /// # use ocpi_kit::{transport::TokenRole, VersionNumber};
+    /// let tnm = PartyRef::new("NL", "TNM").unwrap();
+    /// let peer = AuthenticatedPeer {
+    ///     peer_id: "tnm".into(),
+    ///     role: TokenRole::C,
+    ///     roles: vec![PartyRole::new(tnm.clone(), Role::Cpo), PartyRole::new(tnm.clone(), Role::Emsp)],
+    ///     version: VersionNumber::V2_3_0,
+    /// };
+    /// assert!(peer.holds(&tnm, Role::Cpo) && peer.holds(&tnm, Role::Emsp));
+    /// assert!(!peer.holds(&PartyRef::new("DE", "ABC").unwrap(), Role::Cpo));
+    /// ```
+    #[must_use]
+    pub fn holds(&self, party: &PartyRef, role: Role) -> bool {
+        self.roles.iter().any(|r| r.role == role && &r.party == party)
+    }
+
+    /// The parties this platform speaks for, each once, whatever roles it fills.
+    pub fn parties(&self) -> impl Iterator<Item = &PartyRef> {
+        crate::v2_3_0::credentials::distinct_parties(&self.roles)
+    }
+
+    /// Whether this platform speaks for `party`, in any role.
     ///
     /// This is what decides whether a client-owned-object URL is theirs to write to.
     #[must_use]
     pub fn owns(&self, party: &PartyRef) -> bool {
-        self.parties.iter().any(|p| p == party)
+        self.roles.iter().any(|r| &r.party == party)
     }
 
     /// Checks that this token may address `module`.
@@ -265,7 +318,7 @@ mod tests {
         AuthenticatedPeer {
             peer_id: id.to_owned(),
             role,
-            parties: vec![PartyRef::new("NL", "TNM").unwrap()],
+            roles: vec![PartyRole::new(PartyRef::new("NL", "TNM").unwrap(), Role::Cpo)],
             version: VersionNumber::V2_3_0,
         }
     }
@@ -315,5 +368,42 @@ mod tests {
         assert_eq!(mounted.all().len(), 1, "mounting twice is idempotent");
         assert!(mounted.contains(&ModuleId::Custom("bookings".into()), InterfaceRole::Sender));
         assert!(!mounted.contains(&ModuleId::Booking, InterfaceRole::Receiver));
+    }
+
+    #[test]
+    fn a_peer_built_from_credentials_holds_exactly_its_registered_roles() {
+        use crate::v2_3_0::credentials::CredentialsRole;
+        use crate::v2_3_0::locations::BusinessDetails;
+        let role = |role, country: &str, party: &str| {
+            CredentialsRole::builder()
+                .role(role)
+                .business_details(BusinessDetails::builder().name("Example").build())
+                .party_id(party)
+                .country_code(country)
+                .build()
+        };
+        let credentials = Credentials::builder()
+            .token("token-c")
+            .url(crate::types::Url::new("https://tnm.example.com/ocpi/versions").unwrap())
+            .roles(vec![
+                role(Role::Cpo, "NL", "TNM"),
+                role(Role::Emsp, "NL", "TNM"),
+                role(Role::Cpo, "NL", "TNM"),
+            ])
+            .build();
+        let peer =
+            AuthenticatedPeer::from_credentials("tnm", TokenRole::C, VersionNumber::V2_3_0, &credentials);
+
+        let tnm = PartyRef::new("NL", "TNM").unwrap();
+        assert!(peer.holds(&tnm, Role::Cpo));
+        assert!(
+            peer.holds(&PartyRef::new("nl", "tnm").unwrap(), Role::Emsp),
+            "party ids are case-insensitive"
+        );
+        assert!(!peer.holds(&PartyRef::new("DE", "ABC").unwrap(), Role::Cpo));
+        assert!(!peer.holds(&tnm, Role::Nsp), "the party alone is not enough");
+        assert_eq!(peer.roles.len(), 2, "a repeated role is kept once");
+        assert_eq!(peer.parties().collect::<Vec<_>>(), [&tnm], "one party, whatever its roles");
+        assert!(peer.check_ownership(&tnm).is_ok());
     }
 }

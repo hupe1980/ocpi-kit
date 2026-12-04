@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 use crate::transport::{CredentialsToken, Quirks, ReceiverEndpoint, RoutingScenario, SenderEndpoint};
 use crate::types::{PartyRef, Url};
+use crate::v2_3_0::credentials::{PartyRole, distinct_parties};
+use crate::v2_3_0::types::Role;
 use crate::v2_3_0::versions::VersionDetails;
 use crate::{InterfaceRole, ModuleId, VersionNumber};
 
@@ -18,6 +20,7 @@ use crate::{InterfaceRole, ModuleId, VersionNumber};
 /// use ocpi_kit::client::Peer;
 /// use ocpi_kit::transport::CredentialsToken;
 /// use ocpi_kit::types::{PartyRef, Url};
+/// use ocpi_kit::v2_3_0::types::Role;
 /// use ocpi_kit::{InterfaceRole, ModuleId, VersionNumber};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -25,9 +28,12 @@ use crate::{InterfaceRole, ModuleId, VersionNumber};
 ///     .versions_url(Url::new("https://cpo.example.com/ocpi/versions")?)
 ///     .endpoint(ModuleId::Locations, InterfaceRole::Sender,
 ///               Url::new("https://cpo.example.com/ocpi/cpo/2.3.0/locations")?)
-///     .party(PartyRef::new("NL", "TNM")?)
+///     .role(PartyRef::new("NL", "TNM")?, Role::Cpo)
+///     .role(PartyRef::new("NL", "TNM")?, Role::Emsp)
 ///     .build();
 ///
+/// assert!(peer.holds(&PartyRef::new("NL", "TNM")?, Role::Cpo));
+/// assert_eq!(peer.default_party(), Some(&PartyRef::new("NL", "TNM")?), "one party, two roles");
 /// assert!(peer.implements(&ModuleId::Locations, InterfaceRole::Sender));
 /// assert!(!peer.implements(&ModuleId::Cdrs, InterfaceRole::Sender));
 /// # Ok(())
@@ -39,7 +45,7 @@ pub struct Peer {
     token: CredentialsToken,
     versions_url: Option<Url>,
     endpoints: BTreeMap<(ModuleId, InterfaceRole), Url>,
-    parties: Vec<PartyRef>,
+    roles: Vec<PartyRole>,
     hub: Option<PartyRef>,
     quirks: Quirks,
 }
@@ -55,7 +61,7 @@ impl Peer {
                 token,
                 versions_url: None,
                 endpoints: BTreeMap::new(),
-                parties: Vec::new(),
+                roles: Vec::new(),
                 hub: None,
                 quirks: Quirks::default(),
             },
@@ -80,10 +86,22 @@ impl Peer {
         self.versions_url.as_ref()
     }
 
-    /// The parties this peer speaks for, from the `roles` of its credentials.
+    /// The parties this peer speaks for and the role each fills, from the `roles` of its
+    /// credentials.
     #[must_use]
-    pub fn parties(&self) -> &[PartyRef] {
-        &self.parties
+    pub fn roles(&self) -> &[PartyRole] {
+        &self.roles
+    }
+
+    /// Whether this peer holds `party` in `role`.
+    #[must_use]
+    pub fn holds(&self, party: &PartyRef, role: Role) -> bool {
+        self.roles.iter().any(|r| r.role == role && &r.party == party)
+    }
+
+    /// The parties this peer speaks for, each once, whatever roles it fills.
+    pub fn parties(&self) -> impl Iterator<Item = &PartyRef> {
+        distinct_parties(&self.roles)
     }
 
     /// The hub this peer routes through, if it declared one.
@@ -178,13 +196,13 @@ impl Peer {
 
     /// The party to address a functional request to, when the caller did not name one.
     ///
-    /// A peer that speaks for exactly one party needs no explicit `to`.
+    /// A peer that speaks for exactly one party — in as many roles as it likes — needs no
+    /// explicit `to`.
     #[must_use]
     pub fn default_party(&self) -> Option<&PartyRef> {
-        match self.parties.as_slice() {
-            [only] => Some(only),
-            _ => None,
-        }
+        let mut parties = self.parties();
+        let only = parties.next()?;
+        parties.next().is_none().then_some(only)
     }
 }
 
@@ -217,10 +235,13 @@ impl PeerBuilder {
         self
     }
 
-    /// Adds a party this peer speaks for.
+    /// Adds a party this peer speaks for, in one role. A repeated `(party, role)` is kept once.
     #[must_use]
-    pub fn party(mut self, party: PartyRef) -> Self {
-        self.peer.parties.push(party);
+    pub fn role(mut self, party: PartyRef, role: Role) -> Self {
+        let role = PartyRole::new(party, role);
+        if !self.peer.roles.contains(&role) {
+            self.peer.roles.push(role);
+        }
         self
     }
 
@@ -259,7 +280,7 @@ mod tests {
             .versions_url(url("versions"))
             .endpoint(ModuleId::Credentials, InterfaceRole::Receiver, url("cpo/2.3.0/credentials"))
             .endpoint(ModuleId::Locations, InterfaceRole::Sender, url("cpo/2.3.0/locations"))
-            .party(PartyRef::new("NL", "TNM").unwrap())
+            .role(PartyRef::new("NL", "TNM").unwrap(), Role::Cpo)
             .build()
     }
 
@@ -306,9 +327,25 @@ mod tests {
     fn a_single_party_peer_needs_no_explicit_destination() {
         assert_eq!(peer().default_party(), Some(&PartyRef::new("NL", "TNM").unwrap()));
         let platform = Peer::builder(VersionNumber::V2_3_0, CredentialsToken::new("t").unwrap())
-            .party(PartyRef::new("NL", "AAA").unwrap())
-            .party(PartyRef::new("NL", "BBB").unwrap())
+            .role(PartyRef::new("NL", "AAA").unwrap(), Role::Cpo)
+            .role(PartyRef::new("NL", "BBB").unwrap(), Role::Cpo)
             .build();
         assert_eq!(platform.default_party(), None, "a multi-party platform must be addressed");
+    }
+
+    #[test]
+    fn a_party_in_two_roles_is_one_party_and_holds_both() {
+        let tnm = PartyRef::new("NL", "TNM").unwrap();
+        let peer = Peer::builder(VersionNumber::V2_3_0, CredentialsToken::new("t").unwrap())
+            .role(tnm.clone(), Role::Cpo)
+            .role(tnm.clone(), Role::Emsp)
+            .role(tnm.clone(), Role::Cpo)
+            .build();
+        assert!(peer.holds(&tnm, Role::Cpo) && peer.holds(&tnm, Role::Emsp));
+        assert!(!peer.holds(&PartyRef::new("DE", "ABC").unwrap(), Role::Cpo));
+        assert!(!peer.holds(&tnm, Role::Nsp));
+        assert_eq!(peer.roles().len(), 2, "a repeated role is kept once");
+        assert_eq!(peer.parties().collect::<Vec<_>>(), [&tnm]);
+        assert_eq!(peer.default_party(), Some(&tnm), "two roles do not make two parties");
     }
 }

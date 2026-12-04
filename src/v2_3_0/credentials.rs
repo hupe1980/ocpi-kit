@@ -60,9 +60,14 @@ pub struct Credentials {
 }
 
 impl Credentials {
-    /// Every party this platform speaks for.
+    /// Every party this platform speaks for, once per role it fills.
     pub fn parties(&self) -> impl Iterator<Item = PartyRef> + '_ {
         self.roles.iter().map(CredentialsRole::party)
+    }
+
+    /// Every party this platform speaks for, with the role it fills.
+    pub fn party_roles(&self) -> impl Iterator<Item = PartyRole> + '_ {
+        self.roles.iter().map(CredentialsRole::party_role)
     }
 
     /// Whether this platform hosts the given party.
@@ -175,6 +180,66 @@ impl CredentialsRole {
     pub fn party(&self) -> PartyRef {
         PartyRef { country_code: self.country_code.clone(), party_id: self.party_id.clone() }
     }
+
+    /// The party and its role, without the business details.
+    #[must_use]
+    pub fn party_role(&self) -> PartyRole {
+        PartyRole::new(self.party(), self.role)
+    }
+}
+
+/// A party in one role: a [`CredentialsRole`] without its business details.
+///
+/// OCPI authorises a *party in a role*, not a party: `NL/TNM` may be registered as a CPO and an
+/// eMSP at once, and a Tokens Sender answers only the CPO. This is what the client's `Peer`, the
+/// server's `AuthenticatedPeer` and the hub keep from the credentials handshake.
+///
+/// ```
+/// use ocpi_kit::types::PartyRef;
+/// use ocpi_kit::v2_3_0::credentials::PartyRole;
+/// use ocpi_kit::v2_3_0::types::Role;
+///
+/// let cpo = PartyRole::new(PartyRef::new("NL", "TNM").unwrap(), Role::Cpo);
+/// assert_eq!(cpo.to_string(), "CPO NL/TNM");
+/// ```
+///
+/// Spec: 2.3.0 §credentials_credentials_role_class
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PartyRole {
+    /// The party.
+    pub party: PartyRef,
+    /// The role it fills.
+    pub role: Role,
+}
+
+impl PartyRole {
+    /// A party in a role.
+    #[must_use]
+    pub const fn new(party: PartyRef, role: Role) -> Self {
+        Self { party, role }
+    }
+}
+
+/// Each party of `roles` once, in the order first seen.
+#[cfg(any(feature = "client", feature = "server"))]
+pub(crate) fn distinct_parties(roles: &[PartyRole]) -> impl Iterator<Item = &PartyRef> {
+    roles
+        .iter()
+        .enumerate()
+        .filter(|(i, r)| !roles[..*i].iter().any(|e| e.party == r.party))
+        .map(|(_, r)| &r.party)
+}
+
+impl From<&CredentialsRole> for PartyRole {
+    fn from(role: &CredentialsRole) -> Self {
+        role.party_role()
+    }
+}
+
+impl core::fmt::Display for PartyRole {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} {}", self.role, self.party)
+    }
 }
 
 impl Validate for CredentialsRole {
@@ -202,6 +267,16 @@ mod tests {
             .url(Url::new("https://example.com/ocpi/versions").unwrap())
             .roles(roles)
             .build()
+    }
+
+    #[test]
+    fn a_party_role_keeps_the_role_and_drops_the_business_details() {
+        let c = credentials(vec![role(Role::Cpo, "NL", "TNM"), role(Role::Emsp, "NL", "TNM")]);
+        let roles: Vec<PartyRole> = c.party_roles().collect();
+        let tnm = PartyRef::new("NL", "TNM").unwrap();
+        assert_eq!(roles, [PartyRole::new(tnm.clone(), Role::Cpo), PartyRole::new(tnm, Role::Emsp)]);
+        assert_eq!(roles[1].to_string(), "EMSP NL/TNM");
+        assert_eq!(PartyRole::from(&c.roles[0]), roles[0]);
     }
 
     #[test]

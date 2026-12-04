@@ -32,7 +32,7 @@ is depends on one build-wide switch: `serde_json`'s `arbitrary_precision` featur
 ### Exact mode — one line in your manifest
 
 ```toml
-ocpi-kit = { version = "0.5", features = ["exact-json"] }
+ocpi-kit = { version = "0.6", features = ["exact-json"] }
 ```
 
 Every number is read from its literal and written as one, with no binary float in either

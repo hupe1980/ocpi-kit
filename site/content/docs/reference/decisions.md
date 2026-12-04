@@ -159,6 +159,16 @@ setting, because a switch that only silences a log line is not one.
 the implementation, and for Charging Profiles that freedom is the only thing that can distinguish
 two identically-shaped result bodies. See [Spec errata](@/docs/reference/errata.md).
 
+**A rate limit is answered as HTTP `429`, with the envelope.** The specification forbids an HTTP
+error for a request that reached the OCPI layer, and sends *"errors on the HTTP layer"* as HTTP
+statuses *"including the response format"*. A limit judges the volume, not the request, so it is
+the latter; its envelope carries `2000`, as an answered `4xx` does. Inside a `200` the client could
+not tell "not now" from a judgement on the request. The limiter itself is the deployment's.
+
+**Entitlement is a party in a role.** The handshake declares roles, not parties, and `NL/TNM` may
+be a CPO and an eMSP at once. Keeping only the party made every integrator keep a second copy and
+made a hub count such a party twice.
+
 ## Hub
 
 **A bridging router refuses to serve both interfaces of a module without a receiver prefix.** The

@@ -10,34 +10,36 @@ use std::sync::RwLock;
 use crate::client::Peer;
 use crate::transport::{OcpiError, StatusCode};
 use crate::types::PartyRef;
+use crate::v2_3_0::credentials::PartyRole;
 use crate::v2_3_0::hub_client_info::ConnectionStatus;
 use crate::v2_3_0::types::Role;
 use crate::{InterfaceRole, ModuleId};
 
-/// One platform connected to the hub, and the parties it speaks for.
+/// One platform connected to the hub.
+///
+/// The parties it hosts, and the role each fills, are its [`Peer`]'s
+/// [`roles`](Peer::roles), from the credentials it registered with.
 #[derive(Debug)]
 pub struct ConnectedPlatform {
     /// A stable identifier for the platform.
     pub platform_id: String,
-    /// How to call it.
+    /// How to call it, and whom it speaks for.
     pub peer: Peer,
-    /// The parties it hosts, with the role each fills.
-    pub parties: Vec<(PartyRef, Role)>,
     /// Whether messages can currently be delivered to it.
     pub status: ConnectionStatus,
 }
 
 impl ConnectedPlatform {
-    /// Whether this platform hosts `party`.
+    /// Whether this platform hosts `party`, in any role.
     #[must_use]
     pub fn hosts(&self, party: &PartyRef) -> bool {
-        self.parties.iter().any(|(p, _)| p == party)
+        self.peer.parties().any(|p| p == party)
     }
 
-    /// The role `party` fills at this platform.
+    /// Whether this platform hosts `party` in `role`.
     #[must_use]
-    pub fn role_of(&self, party: &PartyRef) -> Option<Role> {
-        self.parties.iter().find(|(p, _)| p == party).map(|(_, r)| *r)
+    pub fn holds(&self, party: &PartyRef, role: Role) -> bool {
+        self.peer.holds(party, role)
     }
 
     /// Whether messages can currently be delivered.
@@ -161,7 +163,8 @@ impl RoutingTable {
     /// > in the 'OCPI-from-' headers.*
     ///
     /// A party is a recipient when it is connected, fills a role that receives from the sender's
-    /// role, implements the module's Receiver interface, and is not the sender itself.
+    /// role, implements the module's Receiver interface, and is not the sender itself. A party
+    /// filling two such roles is one recipient.
     ///
     /// Spec: 2.3.0 §transport_and_format_message_routing_broadcast_push
     #[must_use]
@@ -177,11 +180,13 @@ impl RoutingTable {
             if !platform.is_reachable() || !platform.implements(module, InterfaceRole::Receiver) {
                 continue;
             }
-            for (party, role) in &platform.parties {
-                if party == sender {
-                    continue;
-                }
-                if role.receives_broadcast_from(sender_role) {
+            for party in platform.peer.parties() {
+                let receives = platform
+                    .peer
+                    .roles()
+                    .iter()
+                    .any(|r| &r.party == party && r.role.receives_broadcast_from(sender_role));
+                if party != sender && receives {
                     targets.push((platform.platform_id.clone(), party.clone()));
                 }
             }
@@ -203,7 +208,7 @@ impl RoutingTable {
             if !platform.is_reachable() || !platform.implements(module, InterfaceRole::Sender) {
                 continue;
             }
-            for (party, _) in &platform.parties {
+            for party in platform.peer.parties() {
                 if party != requester {
                     sources.push((platform.platform_id.clone(), party.clone()));
                 }
@@ -218,15 +223,15 @@ impl RoutingTable {
         self.platforms.read().unwrap_or_else(std::sync::PoisonError::into_inner).keys().cloned().collect()
     }
 
-    /// Every party the hub knows, with its role and connection status.
+    /// Every party the hub knows, once per role, with its connection status.
     ///
-    /// This is what the `hubclientinfo` module publishes.
+    /// This is what the `hubclientinfo` module publishes: one `ClientInfo` per party and role.
     #[must_use]
-    pub fn client_info(&self) -> Vec<(PartyRef, Role, ConnectionStatus)> {
+    pub fn client_info(&self) -> Vec<(PartyRole, ConnectionStatus)> {
         let platforms = self.platforms.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         platforms
             .values()
-            .flat_map(|p| p.parties.iter().map(move |(party, role)| (party.clone(), *role, p.status.clone())))
+            .flat_map(|p| p.peer.roles().iter().map(move |role| (role.clone(), p.status.clone())))
             .collect()
     }
 }
@@ -245,6 +250,9 @@ mod tests {
         modules: &[(ModuleId, InterfaceRole)],
     ) -> ConnectedPlatform {
         let mut builder = Peer::builder(VersionNumber::V2_3_0, CredentialsToken::new("t").unwrap());
+        for (cc, pid, role) in parties {
+            builder = builder.role(PartyRef::new(*cc, *pid).unwrap(), *role);
+        }
         for (module, role) in modules {
             builder = builder.endpoint(
                 module.clone(),
@@ -252,15 +260,7 @@ mod tests {
                 Url::new(format!("https://{id}.example.com/{module}")).unwrap(),
             );
         }
-        ConnectedPlatform {
-            platform_id: id.to_owned(),
-            peer: builder.build(),
-            parties: parties
-                .iter()
-                .map(|(cc, pid, role)| (PartyRef::new(*cc, *pid).unwrap(), *role))
-                .collect(),
-            status,
-        }
+        ConnectedPlatform { platform_id: id.to_owned(), peer: builder.build(), status }
     }
 
     fn table() -> RoutingTable {
@@ -338,5 +338,37 @@ mod tests {
         let err = t.with_platform(&PartyRef::new("NL", "TNM").unwrap(), |_| ()).unwrap_err();
         assert_eq!(err.status_code(), StatusCode::CONNECTION_PROBLEM);
         assert_eq!(t.client_info().len(), 4);
+    }
+
+    #[test]
+    fn a_party_in_two_roles_is_targeted_and_queried_once() {
+        let t = RoutingTable::new();
+        t.upsert(platform(
+            "cpo",
+            &[("NL", "TNM", Role::Cpo)],
+            ConnectionStatus::Connected,
+            &[(ModuleId::Locations, InterfaceRole::Sender)],
+        ));
+        t.upsert(platform(
+            "msp",
+            &[("DE", "ABC", Role::Emsp), ("DE", "ABC", Role::Nsp)],
+            ConnectionStatus::Connected,
+            &[(ModuleId::Locations, InterfaceRole::Receiver), (ModuleId::Locations, InterfaceRole::Sender)],
+        ));
+        let abc = PartyRef::new("DE", "ABC").unwrap();
+
+        let targets =
+            t.broadcast_targets(&PartyRef::new("NL", "TNM").unwrap(), Role::Cpo, &ModuleId::Locations);
+        assert_eq!(
+            targets,
+            [("msp".to_owned(), abc.clone())],
+            "eMSP and NSP both receive, but it is one party"
+        );
+
+        let sources = t.get_all_sources(&PartyRef::new("NL", "TNM").unwrap(), &ModuleId::Locations);
+        assert_eq!(sources, [("msp".to_owned(), abc.clone())], "one GET, not one per role");
+
+        assert_eq!(t.client_info().len(), 3, "hub client info is one entry per role");
+        t.with_platform(&abc, |p| assert!(p.holds(&abc, Role::Nsp) && !p.holds(&abc, Role::Cpo))).unwrap();
     }
 }

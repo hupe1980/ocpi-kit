@@ -23,8 +23,10 @@ use ocpi_kit::server::{
 use ocpi_kit::testkit::{InMemoryLocations, InMemoryTariffs, sample, test_cpo, test_msp, test_token};
 use ocpi_kit::transport::{CredentialsToken, OcpiError, Page, PageQuery, Patch};
 use ocpi_kit::types::{PartyRef, Url};
+use ocpi_kit::v2_3_0::credentials::PartyRole;
 use ocpi_kit::v2_3_0::locations::Location;
 use ocpi_kit::v2_3_0::tariffs::Tariff;
+use ocpi_kit::v2_3_0::types::Role;
 use ocpi_kit::{InterfaceRole, ModuleId, VersionNumber};
 
 // ---------------------------------------------------------------------------------------------
@@ -163,7 +165,7 @@ async fn start(version: VersionNumber) -> Running {
         AuthenticatedPeer {
             peer_id: "msp".to_owned(),
             role: ocpi_kit::transport::TokenRole::C,
-            parties: vec![test_msp()],
+            roles: vec![PartyRole::new(test_msp(), Role::Emsp)],
             version: version.clone(),
         },
     );
@@ -190,7 +192,7 @@ fn peer_at(base: &Url, version: VersionNumber) -> Peer {
         .endpoint(ModuleId::Locations, InterfaceRole::Sender, base.join("locations"))
         .endpoint(ModuleId::Locations, InterfaceRole::Receiver, base.join("receiver").join("locations"))
         .endpoint(ModuleId::Tariffs, InterfaceRole::Sender, base.join("tariffs"))
-        .party(test_cpo())
+        .role(test_cpo(), Role::Cpo)
         .build()
 }
 
@@ -343,14 +345,12 @@ async fn a_hub_carries_a_message_between_two_versions_and_says_what_it_cost() {
     use ocpi_kit::hub::{ConnectedPlatform, Forwardable, Forwarder, RoutingTable};
     use ocpi_kit::transport::{RequestIds, RoutingHeaders};
     use ocpi_kit::v2_3_0::hub_client_info::ConnectionStatus;
-    use ocpi_kit::v2_3_0::types::Role;
 
     let downstream = start(VersionNumber::V2_2_1).await;
     let client = client();
     let table = RoutingTable::new();
     table.upsert(ConnectedPlatform {
         platform_id: "cpo".to_owned(),
-        parties: vec![(test_cpo(), Role::Cpo)],
         status: ConnectionStatus::Connected,
         peer: peer_at(&downstream.base, VersionNumber::V2_2_1),
     });
@@ -404,7 +404,6 @@ async fn a_hub_reports_what_a_downgrade_cost_in_the_status_message() {
     use ocpi_kit::hub::{ConnectedPlatform, Forwardable, Forwarder, RoutingTable};
     use ocpi_kit::transport::{RequestIds, RoutingHeaders};
     use ocpi_kit::v2_3_0::hub_client_info::ConnectionStatus;
-    use ocpi_kit::v2_3_0::types::Role;
 
     // This time the CPO is canonical and the *requester* is on 2.2.1, so the response has to be
     // carried backwards — and the Location the CPO holds has a `help_phone` that cannot come.
@@ -413,7 +412,6 @@ async fn a_hub_reports_what_a_downgrade_cost_in_the_status_message() {
     let table = RoutingTable::new();
     table.upsert(ConnectedPlatform {
         platform_id: "cpo".to_owned(),
-        parties: vec![(test_cpo(), Role::Cpo)],
         status: ConnectionStatus::Connected,
         peer: peer_at(&downstream.base, VersionNumber::V2_3_0),
     });

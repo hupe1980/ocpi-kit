@@ -123,6 +123,11 @@ handler already built.
 Request body size is left to the `axum`/`tower` layer you already have; the router does not add a
 limit of its own, so add `tower_http::limit::RequestBodyLimitLayer` if nothing upstream of you does.
 
+Rate limiting is the deployment's too; answering it is the crate's. A handler returns
+`OcpiError::TooManyRequests` for a `429` with `Retry-After`. On the client side a hint can delay a
+`GET` retry but never park it: one longer than `RetryPolicy::max_delay` ends the retries, and an
+unparseable `Retry-After` is ignored.
+
 ## The supply chain
 
 * `#![forbid(unsafe_code)]` — there is no `unsafe` in this crate.

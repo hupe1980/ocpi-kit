@@ -16,6 +16,7 @@ use ocpi_kit::server::OcpiRouter;
 use ocpi_kit::testkit::{MockPeer, sample, test_cpo, test_msp, test_token};
 use ocpi_kit::transport::{PageQuery, Patch};
 use ocpi_kit::types::{DateTime, Url};
+use ocpi_kit::v2_3_0::types::Role;
 use ocpi_kit::{InterfaceRole, ModuleId, VersionNumber};
 
 struct Running {
@@ -54,7 +55,7 @@ fn peer_at(base: &Url, version: VersionNumber) -> Peer {
     let mut builder = Peer::builder(version, test_token("c"))
         .versions_url(base.join("versions"))
         .endpoint(ModuleId::Credentials, InterfaceRole::Sender, base.join("credentials"))
-        .party(test_cpo());
+        .role(test_cpo(), Role::Cpo);
     for module in
         [ModuleId::Locations, ModuleId::Sessions, ModuleId::Cdrs, ModuleId::Tariffs, ModuleId::Tokens]
     {

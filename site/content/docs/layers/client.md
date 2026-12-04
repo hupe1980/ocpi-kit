@@ -119,6 +119,17 @@ the point of jitter: a schedule computed from the attempt number alone is identi
 client in a fleet, so a peer that has just come back from an outage is hit by all of them at the
 same instant. Jitter that every client computes the same way is not jitter.
 
+A `429 Too Many Requests` becomes `OcpiError::TooManyRequests { retry_after }`, read from
+`Retry-After` (seconds or an HTTP date). A `GET` is retried no sooner than it asks; a hint longer
+than `RetryPolicy::max_delay` ends the retries, and the caller gets the hint.
+
+## Who the partner is
+
+The handshake's `roles` are kept as `PartyRole`s — a party *in a role*. `peer.holds(&party,
+Role::Cpo)` answers the question a module's entitlement rests on, `peer.parties()` lists each party
+once, and a peer that speaks for one party in several roles is still addressed by default.
+`PeerState::Registered` stores the roles; rebuild with `Peer::builder(..).role(party, role)`.
+
 ## Getting back in sync after an outage
 
 The specification is explicit that you must **not** queue and replay:

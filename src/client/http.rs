@@ -186,17 +186,27 @@ impl Transport {
             match self.attempt(request, token, quirks).await {
                 Ok(result) => return Ok(result),
                 Err(error) if attempt < retries && error.is_transient() => {
-                    #[cfg(feature = "client")]
+                    let backoff =
+                        self.config.retry.delay_for(attempt, RetryPolicy::seed_from(&request.ids.request_id));
+                    // A server that said how long to wait is never retried sooner; one that asked
+                    // for longer than this client is prepared to wait is not retried at all.
+                    let delay = match &error {
+                        OcpiError::TooManyRequests { retry_after: Some(hint) }
+                            if *hint > self.config.retry.max_delay =>
+                        {
+                            return Err(error);
+                        }
+                        OcpiError::TooManyRequests { retry_after: Some(hint) } => backoff.max(*hint),
+                        _ => backoff,
+                    };
                     tracing::debug!(
                         attempt,
                         %error,
+                        delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
                         url = request.url.as_str(),
                         "retrying a GET after a transient failure",
                     );
-                    tokio::time::sleep(
-                        self.config.retry.delay_for(attempt, RetryPolicy::seed_from(&request.ids.request_id)),
-                    )
-                    .await;
+                    tokio::time::sleep(delay).await;
                 }
                 Err(error) => return Err(error),
             }
@@ -278,14 +288,19 @@ impl Transport {
 
         let bytes = response.bytes().await.map_err(transport_error)?;
 
-        // The five HTTP statuses the specification does use, before the OCPI layer is reached.
+        // The HTTP-layer statuses, before the OCPI layer is reached.
         if !status.is_success() {
             return Err(match status.as_u16() {
                 400 => OcpiError::MalformedJson(preview(&bytes)),
                 401 => OcpiError::Unauthorized(preview(&bytes)),
                 404 => OcpiError::NotFound(request.url.as_str().to_owned()),
                 405 => OcpiError::MethodNotAllowed(request.url.as_str().to_owned()),
-                // The peer answered, outside the five statuses the specification names. That is
+                429 => OcpiError::TooManyRequests {
+                    retry_after: headers
+                        .get(http::header::RETRY_AFTER)
+                        .and_then(|v| crate::transport::parse_retry_after(v, crate::types::DateTime::now())),
+                },
+                // The peer answered, outside the HTTP-layer statuses above. That is
                 // a different fact from "nothing reached them", and a sender draining a queue
                 // acts on it differently — so it gets its own variant rather than a string with
                 // an `HTTP 422:` prefix that a caller has to parse back out.

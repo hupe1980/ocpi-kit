@@ -153,12 +153,15 @@ axum::serve(tokio::net::TcpListener::bind("0.0.0.0:8080").await?, app).await?;
 One trait per module and interface — Locations, Sessions, CDRs, Tariffs, Tokens, Commands,
 Charging Profiles, Payments, Hub Client Info and Credentials — and the router handles the rest:
 
-* **The status-code rules.** Only five situations get an HTTP error status; everything that reached
-  the OCPI layer is `200 OK` with a four-digit code in the body.
+* **The status-code rules.** Only the HTTP-layer errors get an HTTP error status; everything that
+  reached the OCPI layer is `200 OK` with a four-digit code in the body. A rate limit returns
+  `OcpiError::TooManyRequests` — `429` with `Retry-After`, which the client honours.
 * **`CREDENTIALS_TOKEN_A` scoping.** A bootstrap token used on any module other than `credentials`
   and `versions` gets a 401.
 * **Ownership of client-owned objects.** A platform writing under a `country_code`/`party_id` that
   is not one of its own roles gets a 404, and your handler is never called.
+* **Roles, not just parties.** `context.requester_holds(Role::Cpo)` answers from the handshake, for
+  a module you serve to one role only.
 * **`X-Request-ID` / `X-Correlation-ID`**, echoed and generated.
 * **`/versions` and version details generated from exactly what was mounted**, so discovery cannot
   disagree with reality.

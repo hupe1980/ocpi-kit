@@ -220,6 +220,25 @@ pub enum OcpiError {
     #[error("method not allowed: {0}")]
     MethodNotAllowed(String),
 
+    /// The server refuses the request for now because the client sent too many: HTTP `429`.
+    ///
+    /// A limit judges the volume, not the request, and is applied before the request reaches
+    /// the OCPI layer — so it is one of the HTTP-layer errors the specification sends as an HTTP
+    /// status *"including the response format"*, with OCPI status `2000` in the envelope.
+    /// `retry_after` is the `Retry-After` header: a handler sets it, the server writes it in
+    /// whole seconds rounded up, and the client reads it back (delta-seconds or HTTP-date).
+    ///
+    /// Transient, and answered: a `GET` is retried no earlier than `retry_after`, and not at
+    /// all when that exceeds the client's `RetryPolicy::max_delay`; a write is
+    /// never retried.
+    ///
+    /// Spec: 2.3.0 §transport_and_format_response_format
+    #[error("too many requests{}", format_retry_after(*.retry_after))]
+    TooManyRequests {
+        /// How long the server asked the client to wait, if it said.
+        retry_after: Option<core::time::Duration>,
+    },
+
     /// The transport failed: connection refused, TLS failure, non-JSON body.
     ///
     /// **Nothing reached the peer's OCPI layer**, so whatever was being sent is still owed.
@@ -234,9 +253,10 @@ pub enum OcpiError {
 
     /// The peer answered with an HTTP status the specification does not name.
     ///
-    /// OCPI uses exactly five HTTP error statuses — `400`, `401`, `403`, `404` and `405` — and
-    /// puts everything else in the envelope's own `status_code`. A peer answering `422`, `409`,
-    /// `429` or `500` is outside the protocol, and this variant carries what it said.
+    /// OCPI names `400`, `401`, `404` and `405`, and this crate adds `429`
+    /// ([`TooManyRequests`](Self::TooManyRequests)); everything else goes in the envelope's own
+    /// `status_code`. A peer answering `422`, `409` or `500` is outside the protocol, and this
+    /// variant carries what it said.
     ///
     /// **The distinction this exists for.** A sender draining a queue of CDRs has to tell two
     /// opposite facts apart, and there is no third reading:
@@ -300,6 +320,15 @@ fn format_message(message: Option<&String>) -> String {
     message.map_or_else(String::new, |m| format!(": {m}"))
 }
 
+fn format_retry_after(retry_after: Option<core::time::Duration>) -> String {
+    retry_after.map_or_else(String::new, |d| format!("; retry after {}s", retry_after_secs(d)))
+}
+
+/// `Retry-After` in whole seconds, rounded up: never invite a retry sooner than asked.
+pub(crate) fn retry_after_secs(delay: core::time::Duration) -> u64 {
+    delay.as_secs() + u64::from(delay.subsec_nanos() > 0)
+}
+
 impl OcpiError {
     /// The OCPI status code this error should be reported as.
     #[must_use]
@@ -312,7 +341,8 @@ impl OcpiError {
             Self::Unauthorized(_)
             | Self::TokenAOutOfScope
             | Self::NotFound(_)
-            | Self::MethodNotAllowed(_) => StatusCode::CLIENT_ERROR,
+            | Self::MethodNotAllowed(_)
+            | Self::TooManyRequests { .. } => StatusCode::CLIENT_ERROR,
             // The peer answered outside the protocol. A `4xx` is its judgement on what we sent,
             // which is a client error; a `5xx` is its own failure.
             Self::Status { code, .. } if *code < 500 => StatusCode::CLIENT_ERROR,
@@ -337,9 +367,10 @@ impl OcpiError {
     /// | `CREDENTIALS_TOKEN_A` outside `credentials`/`versions` | `401` |
     /// | GET of a resource that does not exist | `404` |
     /// | credentials POST when registered, PUT/DELETE when not | `405` |
+    /// | too many requests (a rate limit, before the OCPI layer) | `429` |
     /// | anything else | `200` |
     ///
-    /// Spec: 2.3.0 §status_codes_status_codes
+    /// Spec: 2.3.0 §status_codes_status_codes, §transport_and_format_response_format
     #[must_use]
     pub const fn http_status(&self) -> u16 {
         match self {
@@ -347,6 +378,7 @@ impl OcpiError {
             Self::Unauthorized(_) | Self::TokenAOutOfScope => 401,
             Self::NotFound(_) => 404,
             Self::MethodNotAllowed(_) => 405,
+            Self::TooManyRequests { .. } => 429,
             _ => 200,
         }
     }
@@ -364,10 +396,10 @@ impl OcpiError {
     #[must_use]
     pub fn is_transient(&self) -> bool {
         match self {
-            Self::Transport(_) | Self::Timeout(_) => true,
-            // The peer answered. `5xx` and `429` say "not now"; every other status is a judgement
-            // on the document, and repeating it produces the same judgement.
-            Self::Status { code, .. } => *code >= 500 || *code == 429,
+            Self::Transport(_) | Self::Timeout(_) | Self::TooManyRequests { .. } => true,
+            // The peer answered. A `5xx` says "not now"; every other status is a judgement on the
+            // document, and repeating it produces the same judgement.
+            Self::Status { code, .. } => *code >= 500,
             Self::Remote { status_code, .. } => {
                 matches!(status_code.class(), StatusClass::ServerError | StatusClass::HubError)
             }
@@ -497,7 +529,17 @@ mod tests {
             OcpiError::Status { code: 503, body: String::new() }.is_transient(),
             "a 5xx says not now, not no"
         );
-        assert!(OcpiError::Status { code: 429, body: String::new() }.is_transient());
         assert!(!OcpiError::Status { code: 409, body: String::new() }.is_transient());
+    }
+
+    #[test]
+    fn too_many_requests_is_an_answered_transient_429_with_a_2000_envelope() {
+        let error = OcpiError::TooManyRequests { retry_after: Some(core::time::Duration::from_millis(1200)) };
+        assert_eq!(error.http_status(), 429);
+        assert_eq!(error.status_code(), StatusCode::CLIENT_ERROR);
+        assert!(error.is_transient());
+        assert!(error.was_answered(), "the server formed a response; it just said not now");
+        assert_eq!(error.to_string(), "too many requests; retry after 2s", "rounded up, never sooner");
+        assert_eq!(OcpiError::TooManyRequests { retry_after: None }.to_string(), "too many requests");
     }
 }
