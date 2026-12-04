@@ -93,6 +93,29 @@ impl<'a> ModuleClient<'a> {
         OcpiRequest::new(method, url, self.module.clone()).routed(self.routing())
     }
 
+    /// Sends a request whose answer carries no data worth decoding: `Ok` on an OCPI success.
+    async fn send_ack(&self, request: &OcpiRequest) -> Result<(), OcpiError> {
+        let (response, _) = self
+            .transport
+            .send_with_headers::<serde_json::Value>(request, self.peer.token(), self.peer.quirks())
+            .await?;
+        if response.is_success() { Ok(()) } else { Err(response.into_result().unwrap_err()) }
+    }
+
+    /// `POST {response_url}` with an asynchronous result, discarding the answer's payload.
+    ///
+    /// The URL was chosen by the peer, so it is checked like any other: against the URL policy
+    /// before the request, and on every connected address by the egress guard.
+    async fn post_result<B: Serialize + Validate>(
+        &self,
+        response_url: &Url,
+        body: &B,
+    ) -> Result<(), OcpiError> {
+        check_outgoing(body, self.transport.config())?;
+        let request = self.request(Method::POST, response_url.clone()).with_body(body)?;
+        self.send_ack(&request).await
+    }
+
     fn missing(&self, role: InterfaceRole) -> OcpiError {
         OcpiError::NotFound(format!(
             "the peer does not implement the {} interface of the {} module",
@@ -129,11 +152,7 @@ impl<'a> ModuleClient<'a> {
     pub async fn put<T: Serialize + Validate>(&self, url: Url, body: &T) -> Result<(), OcpiError> {
         check_outgoing(body, self.transport.config())?;
         let request = self.request(Method::PUT, url).with_body(body)?;
-        let (response, _) = self
-            .transport
-            .send_with_headers::<serde_json::Value>(&request, self.peer.token(), self.peer.quirks())
-            .await?;
-        if response.is_success() { Ok(()) } else { Err(response.into_result().unwrap_err()) }
+        self.send_ack(&request).await
     }
 
     /// `POST {url}` with a body, decoding the response payload.
@@ -168,11 +187,7 @@ impl<'a> ModuleClient<'a> {
             });
         }
         let request = self.request(Method::PATCH, url).with_body(patch.as_value())?;
-        let (response, _) = self
-            .transport
-            .send_with_headers::<serde_json::Value>(&request, self.peer.token(), self.peer.quirks())
-            .await?;
-        if response.is_success() { Ok(()) } else { Err(response.into_result().unwrap_err()) }
+        self.send_ack(&request).await
     }
 
     /// `DELETE {url}`.
@@ -182,11 +197,7 @@ impl<'a> ModuleClient<'a> {
     /// Propagates transport and OCPI-level errors.
     pub async fn delete(&self, url: Url) -> Result<(), OcpiError> {
         let request = self.request(Method::DELETE, url);
-        let (response, _) = self
-            .transport
-            .send_with_headers::<serde_json::Value>(&request, self.peer.token(), self.peer.quirks())
-            .await?;
-        if response.is_success() { Ok(()) } else { Err(response.into_result().unwrap_err()) }
+        self.send_ack(&request).await
     }
 
     /// The peer's version, when it is one this crate has to translate for. `None` is the fast
@@ -330,11 +341,7 @@ impl<'a> ModuleClient<'a> {
     }
 
     async fn expect_success(&self, request: OcpiRequest) -> Result<(), OcpiError> {
-        let (response, _) = self
-            .transport
-            .send_with_headers::<serde_json::Value>(&request, self.peer.token(), self.peer.quirks())
-            .await?;
-        if response.is_success() { Ok(()) } else { Err(response.into_result().unwrap_err()) }
+        self.send_ack(&request).await
     }
 
     /// Crawls every page of a Sender list endpoint.
@@ -672,8 +679,6 @@ impl<'a> CommandsClient<'a> {
     ) -> Result<crate::v2_3_0::commands::CommandResponse, OcpiError> {
         use crate::v2_3_0::commands::Command;
         let endpoint = self.0.receiver_endpoint().ok_or_else(|| self.0.missing(InterfaceRole::Receiver))?;
-        // The `response_url` is a URL this party will be called back on, so it is checked against
-        // the same policy as anything else this process would fetch.
         let url = endpoint.base().join(command.command_type().as_str());
         match command {
             // `CommandResponse` is the same object in every version; only two of the five
@@ -688,6 +693,30 @@ impl<'a> CommandsClient<'a> {
             Command::StopSession(c) => self.0.post_bridged(url, c, None, None).await,
             Command::UnlockConnector(c) => self.0.post_bridged(url, c, None, None).await,
         }
+    }
+
+    /// `POST {response_url}` — a CPO delivering the Charge Point's answer to a command.
+    ///
+    /// The `response_url` is the eMSP's, so it goes through the client's
+    /// [`UrlPolicy`](crate::types::UrlPolicy) and egress guard: a private or loopback address
+    /// is refused with [`OcpiError::UrlRefused`] before anything is connected to. Not retried.
+    ///
+    /// # Errors
+    ///
+    /// [`OcpiError::Unsupported`] for an OCPI 2.1.1 peer, which has no `CommandResult` (post a
+    /// 2.1.1 `CommandResponse` with [`ModuleClient::post`]); otherwise validation, URL policy,
+    /// transport and OCPI-level errors.
+    pub async fn post_result(
+        &self,
+        response_url: &Url,
+        result: &crate::v2_3_0::commands::CommandResult,
+    ) -> Result<(), OcpiError> {
+        if matches!(self.0.peer.version(), crate::VersionNumber::V2_1_1 | crate::VersionNumber::V2_1) {
+            return Err(OcpiError::Unsupported(
+                "OCPI 2.1.1 has no CommandResult; post a 2.1.1 CommandResponse".to_owned(),
+            ));
+        }
+        self.0.post_result(response_url, result).await
     }
 }
 
@@ -1026,6 +1055,49 @@ impl<'a> ChargingProfilesClient<'a> {
     ) -> Result<(), OcpiError> {
         let endpoint = self.0.sender_endpoint().ok_or_else(|| self.0.missing(InterfaceRole::Sender))?;
         self.0.put(endpoint.object(session_id), profile).await
+    }
+
+    /// `POST {response_url}` — a CPO answering a GET of the active profile.
+    ///
+    /// The three result posts go through the client's
+    /// [`UrlPolicy`](crate::types::UrlPolicy) and egress guard, like
+    /// [`CommandsClient::post_result`], and are not retried.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation, URL policy, transport and OCPI-level errors.
+    pub async fn post_active_profile_result(
+        &self,
+        response_url: &Url,
+        result: &crate::v2_3_0::charging_profiles::ActiveChargingProfileResult,
+    ) -> Result<(), OcpiError> {
+        self.0.post_result(response_url, result).await
+    }
+
+    /// `POST {response_url}` — a CPO answering a PUT of a profile.
+    ///
+    /// # Errors
+    ///
+    /// As [`ChargingProfilesClient::post_active_profile_result`].
+    pub async fn post_profile_result(
+        &self,
+        response_url: &Url,
+        result: &crate::v2_3_0::charging_profiles::ChargingProfileResult,
+    ) -> Result<(), OcpiError> {
+        self.0.post_result(response_url, result).await
+    }
+
+    /// `POST {response_url}` — a CPO answering a DELETE of a profile.
+    ///
+    /// # Errors
+    ///
+    /// As [`ChargingProfilesClient::post_active_profile_result`].
+    pub async fn post_clear_profile_result(
+        &self,
+        response_url: &Url,
+        result: &crate::v2_3_0::charging_profiles::ClearProfileResult,
+    ) -> Result<(), OcpiError> {
+        self.0.post_result(response_url, result).await
     }
 }
 

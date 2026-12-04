@@ -4,6 +4,28 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] — 2026-12-04
+
+Asynchronous results get typed calls, and a coordinate is checked where it is built. Both from
+downstream requests.
+
+### Added
+
+- **`CommandsClient::post_result`** and **`ChargingProfilesClient::{post_active_profile_result,
+  post_profile_result, post_clear_profile_result}`**: a CPO posting the Charge Point's answer to the
+  peer's `response_url`. Through the URL policy and egress guard, never retried; `Ok(())` on an
+  OCPI success. `post_result` refuses an OCPI 2.1.1 peer, which has no `CommandResult`.
+- `CommandResult::new`, `ChargingProfileResult::new`, `ClearProfileResult::new`.
+- **`GeoLocation::from_decimal`** and `AdditionalGeoLocation::{new, from_decimal}`: decimals
+  written in the specification's format, padded to five decimals and rounded to seven (six where
+  seven would exceed the field's length).
+
+### Changed
+
+- **Breaking:** `GeoLocation::new` refuses a coordinate that does not match the specification's
+  pattern (`"52.52"`), with an `InvalidString` naming it. Parsing is unchanged.
+- New spec erratum: the coordinate patterns allow one character more than the fields' lengths.
+
 ## [0.6.0] — 2026-12-04
 
 Every party keeps its role, and a server can say "not now". Both from downstream requests.
@@ -406,6 +428,7 @@ extract the specification's own examples into the round-trip suite.
 
 Name reservation. No functionality.
 
+[0.7.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.3.0...v0.4.0

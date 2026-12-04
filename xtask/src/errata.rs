@@ -382,6 +382,21 @@ const ERRATA: &[Erratum] = &[
                       recorded so nobody copies the example",
         state: State::FixedUpstream { branch: "2.3.0/hotfix/core-editorial", commit: "ac7b49043d" },
     },
+    Erratum {
+        id: "E23",
+        title: "the coordinate patterns admit one character more than the fields' lengths \
+                (`-179.1234567` matches the longitude regex; `string(11)` refuses it); 2.2.1 too",
+        release: "ocpi-2.3.0",
+        file: "mod_locations.asciidoc",
+        present: &[
+            r"string>>\(10\) \|1 \|Latitude of the point.*Regex: `-\?\[0-9\]\{1,2\}\\\.\[0-9\]\{5,7\}`",
+            r"string>>\(11\) \|1 \|Longitude of the point.*Regex: `-\?\[0-9\]\{1,3\}\\\.\[0-9\]\{5,7\}`",
+        ],
+        absent: &[],
+        consequence: "the constructors enforce both; `GeoLocation::from_decimal` writes six \
+                      decimals where seven would not fit",
+        state: State::Open,
+    },
 ];
 
 /// Re-derives every erratum from the vendored specification.

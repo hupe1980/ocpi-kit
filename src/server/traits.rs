@@ -371,9 +371,9 @@ pub trait TariffsReceiver: Send + Sync + 'static {
 /// `response_url`. This trait covers the first; the second is an outgoing request the
 /// implementation makes when the Charge Point answers.
 ///
-/// **Check the `response_url` before calling it.** It comes from the peer, and a party that
-/// fetches it unconditionally is an SSRF proxy; the [`client`](crate::client) does this check for
-/// you.
+/// The `response_url` comes from the peer: post to it with the client's
+/// `CommandsClient::post_result`, which applies the [`UrlPolicy`](crate::types::UrlPolicy) and
+/// egress guard. A party that fetches it unchecked is an SSRF proxy.
 ///
 /// Spec: 2.3.0 §mod_commands_commands_module
 pub trait CommandsReceiver: Send + Sync + 'static {
@@ -514,8 +514,9 @@ pub trait HubClientInfoReceiver: Send + Sync + 'static {
 /// > response from the EVSE itself, that will be sent via an asynchronous POST on the Sender
 /// > interface if this response is `ACCEPTED`.*
 ///
-/// **Check the `response_url` before calling it.** It comes from the peer; see
-/// [`UrlPolicy`](crate::types::UrlPolicy).
+/// The `response_url` comes from the peer: post to it with the client's
+/// `ChargingProfilesClient::post_*_result` methods, which apply the
+/// [`UrlPolicy`](crate::types::UrlPolicy) and egress guard.
 ///
 /// Spec: 2.3.0 §mod_charging_profiles_cpo_interface
 pub trait ChargingProfilesReceiver: Send + Sync + 'static {

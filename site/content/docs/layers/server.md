@@ -114,6 +114,16 @@ perfectly conformant. What the pair buys you is that the mount and the URL canno
 and a result posted into a 404 is a bug you find minutes later, from a Charge Point, in
 production.
 
+On the CPO side, post the result with the typed client calls. The `response_url` is the peer's,
+so it goes through the client's URL policy and egress guard; a private address is refused before
+anything is connected to, and a result post is never retried:
+
+```rust
+let emsp = client.peer(&peer, my_party);
+emsp.commands().post_result(&response_url, &CommandResult::new(CommandResultType::Accepted)).await?;
+emsp.charging_profiles().post_clear_profile_result(&response_url, &ClearProfileResult::new(ChargingProfileResultType::Accepted)).await?;
+```
+
 Generate the unique id unguessably. See [Security](@/docs/reference/security.md).
 
 ## What it deliberately leaves to you

@@ -733,3 +733,137 @@ async fn a_hand_built_client_that_follows_redirects_itself_is_caught() {
         "{error:?}"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Asynchronous results: a CPO posting to the eMSP's response_url
+// ---------------------------------------------------------------------------------------------
+
+mod results {
+    use super::*;
+    use ocpi_kit::v2_3_0::charging_profiles::{
+        ActiveChargingProfileResult, ChargingProfileResult, ChargingProfileResultType, ClearProfileResult,
+    };
+    use ocpi_kit::v2_3_0::commands::{CommandResult, CommandResultType};
+
+    fn emsp() -> Peer {
+        Peer::builder(VersionNumber::V2_3_0, test_token("e")).role(test_msp(), Role::Emsp).build()
+    }
+
+    fn acknowledged() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status_code": 1000,
+            "timestamp": "2024-03-01T10:00:00Z",
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_command_result_reaches_the_response_url_with_the_routing_headers() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/commands/START_SESSION/42"))
+            .and(header("OCPI-to-party-id", "ABC"))
+            .and(header("OCPI-from-party-id", "TNM"))
+            .and(wiremock::matchers::body_json(serde_json::json!({"result": "ACCEPTED"})))
+            .respond_with(acknowledged())
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let peer = emsp();
+        let url = base(&server).join("commands/START_SESSION/42");
+        client()
+            .peer(&peer, test_cpo())
+            .commands()
+            .post_result(&url, &CommandResult::new(CommandResultType::Accepted))
+            .await
+            .expect("an envelope without data is a success");
+    }
+
+    #[tokio::test]
+    async fn a_refused_response_url_is_never_connected_to() {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any()).respond_with(acknowledged()).expect(0).mount(&server).await;
+
+        // The default policy, with plain HTTP allowed so that the address is what it refuses:
+        // wiremock listens on loopback.
+        let config = ClientConfig::default();
+        let policy = config.url_policy.clone().allowing_http();
+        let c = OcpiClient::with_config(config.with_url_policy(policy)).expect("can build a client");
+        let peer = emsp();
+        let on = c.peer(&peer, test_cpo());
+        let url = base(&server).join("callback");
+        let accepted = ChargingProfileResultType::Accepted;
+        let errors = [
+            on.commands().post_result(&url, &CommandResult::new(CommandResultType::Accepted)).await,
+            on.charging_profiles()
+                .post_active_profile_result(
+                    &url,
+                    &ActiveChargingProfileResult::builder()
+                        .result(ChargingProfileResultType::Unknown)
+                        .build(),
+                )
+                .await,
+            on.charging_profiles().post_profile_result(&url, &ChargingProfileResult::new(accepted)).await,
+            on.charging_profiles().post_clear_profile_result(&url, &ClearProfileResult::new(accepted)).await,
+        ];
+        for error in errors {
+            let error = error.expect_err("refused");
+            assert!(matches!(error, OcpiError::UrlRefused { .. }), "{error:?}");
+            assert!(
+                error.to_string().contains("loopback") || error.to_string().contains("private"),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_emsps_ocpi_error_is_returned() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status_code": 2003,
+                "status_message": "Unknown command",
+                "timestamp": "2024-03-01T10:00:00Z",
+            })))
+            .mount(&server)
+            .await;
+        let peer = emsp();
+        let error = client()
+            .peer(&peer, test_cpo())
+            .charging_profiles()
+            .post_profile_result(
+                &base(&server).join("cb"),
+                &ChargingProfileResult::new(ChargingProfileResultType::Rejected),
+            )
+            .await
+            .expect_err("the eMSP refused it");
+        assert_eq!(error.status_code(), StatusCode::new(2003), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_result_post_is_sent_once_even_when_the_emsp_is_unavailable() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(503)).expect(1).mount(&server).await;
+        let peer = emsp();
+        let error = client()
+            .peer(&peer, test_cpo())
+            .commands()
+            .post_result(&base(&server).join("cb"), &CommandResult::new(CommandResultType::Failed))
+            .await
+            .expect_err("503");
+        assert!(error.is_transient(), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_2_1_1_peer_is_told_it_has_no_command_result() {
+        let peer = Peer::builder(VersionNumber::V2_1_1, test_token("e")).role(test_msp(), Role::Emsp).build();
+        let url = Url::new("https://emsp.example.com/cb").expect("valid");
+        let error = client()
+            .peer(&peer, test_cpo())
+            .commands()
+            .post_result(&url, &CommandResult::new(CommandResultType::Accepted))
+            .await
+            .expect_err("2.1.1 has no CommandResult");
+        assert!(matches!(error, OcpiError::Unsupported(_)), "{error:?}");
+    }
+}

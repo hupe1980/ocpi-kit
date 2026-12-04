@@ -555,7 +555,7 @@ mod tests {
     #[test]
     fn wire_identical_types_are_the_same_rust_type_in_both_versions() {
         // A GeoLocation needs no conversion between 2.2.1 and 2.3.0 because it is one type.
-        let geo: GeoLocation = crate::v2_3_0::locations::GeoLocation::new("52.010", "4.35000").unwrap();
+        let geo: GeoLocation = crate::v2_3_0::locations::GeoLocation::new("52.01000", "4.35000").unwrap();
         let _: crate::v2_3_0::locations::GeoLocation = geo;
     }
 }

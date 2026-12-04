@@ -177,7 +177,8 @@ Charging Profiles, Payments, Hub Client Info and Credentials — and the router 
   Charging Profiles that is load-bearing rather than merely open: `ChargingProfileResult` and
   `ClearProfileResult` are the same JSON object, so nothing but the URL can tell a rejected `PUT`
   from a rejected `DELETE`. The router mounts one path per result kind and `server::CallbackUrls`
-  builds the matching URLs, so the two cannot drift apart.
+  builds the matching URLs, so the two cannot drift apart. The CPO posts back with
+  `commands().post_result(…)` and its Charging Profiles siblings, under the client's URL policy.
 
 ## Hub
 
