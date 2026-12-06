@@ -4,6 +4,31 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] — 2026-12-06
+
+A refused identifier says which rule it broke and where, and parsed identifiers load from
+configuration. From a downstream comparison of three crates at the roaming layer.
+
+### Fixed
+
+- An EVSE ID refusal quoted the eMAID's separator rule ("every section boundary or nowhere"),
+  which does not hold for EVSE IDs: `DE*AB7E1` is valid.
+- An EVSE ID with no outlet was refused for two different reasons: `NL*TNM*E*` as a separator
+  error, `NL*TNM*E` as a length error.
+
+### Changed
+
+- **Breaking:** `InvalidIdFormat::Separators` is replaced by `Separator { position }` (a separator
+  where none may stand, for both identifiers: `N*LTNM*E1` → position 1) and `SeparatorLayout`
+  (an eMAID with separators at some boundaries only, or two kinds).
+
+### Added
+
+- `InvalidIdFormat::EmptyOutlet`: an EVSE ID whose outlet id has no letter or digit.
+- `EvseIdParts` and `ContractIdParts` implement `Serialize` (the compact form) and `Deserialize`
+  (through `parse`), so a whitelist file loads into a `HashSet<ContractIdParts>`. A malformed
+  entry fails the load with its reason, never echoing the id.
+
 ## [0.8.0] — 2026-12-06
 
 eMAIDs and EVSE IDs parse strictly, so one contract is one whitelist key. From downstream bug

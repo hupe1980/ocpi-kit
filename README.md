@@ -22,14 +22,12 @@ cargo add ocpi-kit
 **Money is never a float.** Every `number` in every object is an exact decimal
 (`rust_decimal::Decimal` behind `types::Number`). No public field of any OCPI object in this crate
 is an `f32` or `f64`, the pricing engine has none either, and `cargo run -p xtask -- no-floats`
-enforces that in CI. Every other Rust OCPI type set models prices as `f64`; a binary float cannot
-represent `0.10`, and cents decide real disputes.
+enforces that in CI. A binary float cannot represent `0.10`, and cents decide real disputes.
 
 **Nothing a peer sent is thrown away.** Undocumented JSON fields land in a `types::Extensions` map
 and are written back verbatim. An enum value this crate has never heard of keeps its text in a
 `Custom(String)` variant. A hub built on `ocpi-kit` forwards a vendor extension it does not
-understand without damaging it — which is what OCPI 2.3.0's extensibility chapter asks for, and the
-single most common way real hubs lose data.
+understand without damaging it, as OCPI 2.3.0's extensibility chapter asks.
 
 **Parsing and conformance are separate questions.** A peer that overruns a `string(45)` cannot make
 a whole page of Locations undecodable. The value arrives; `Validate::validate` reports it with an
@@ -72,7 +70,7 @@ That is what lets two parties compare reasoning instead of comparing totals and 
 
 | Layer | Feature | What it gives you |
 |---|---|---|
-| `types` | *(always)* | `CiString`, `DateTime`, `Number`, `Url`, `Extensions`, RFC 6901 validation |
+| `types` | *(always)* | `CiString`, `DateTime`, `Number`, `Url`, `Extensions`, RFC 6901 validation, eMAID and EVSE ID parsing |
 | `v2_3_0` | `v2_3_0` | the OCPI 2.3.0 core wire model — 58 objects, Invoice Reconciliation included |
 | `v2_2_1` | `v2_2_1` | the OCPI 2.2.1 wire model — 53 objects, as a delta from 2.3.0 |
 | `v2_1_1` | `v2_1_1` | the OCPI 2.1.1 wire model — 33 objects (legacy peers) |
@@ -301,68 +299,41 @@ $ ocpi schema location --version 2.3.0
 at; the test suite holds it to this crate's own conformance runner. `--version 2.2.1` serves 2.2.1
 from the same handlers.
 
-## Spec traceability
+## Identifiers
 
-Every public item carries a `Spec: <version> §<anchor>` line naming the AsciiDoc anchor in the OCPI
-source it implements. Repository automation checks the crate against **pinned** specification
-sources, because OCPI edits released branches in place:
+`contract_id` and `evse_id` stay strings on the wire. Parse them when you compare or key them:
 
-```console
-$ cargo run -p xtask -- spec-sync --fetch       # the five pinned commits, exactly
-$ cargo run -p xtask -- spec-sync --check       # 479 files, verified against a lock
-$ cargo run -p xtask -- spec-coverage --check   # every object's fields vs the spec's property tables
-$ cargo run -p xtask -- enum-coverage --check   # every enum's values vs the spec's value tables
-$ cargo run -p xtask -- field-shapes --check    # every field's cardinality and length
-$ cargo run -p xtask -- endpoints --check       # the URLs we build vs the ones the spec writes
-$ cargo run -p xtask -- errata --check          # every recorded spec defect is still in its recorded state
-$ cargo run -p xtask -- sync-fixtures           # re-import the spec's own JSON examples
-$ cargo run -p xtask -- no-floats               # the no-f64 guarantee
-$ cargo run -p xtask -- validate-coverage --check # every field reaches the validator
-$ cargo run -p xtask -- dead-config             # every setting does something
+```rust
+let id: ContractIdParts = "DE-8AA-CA2B3C4D5-L".parse()?;   // ISO 15118-1 eMAID, check character verified
+assert_eq!(id, "de8aaca2b3c4d5".parse()?);                // one contract, one whitelist key
+assert_eq!(EvseIdParts::parse("N*LTNM*E1"), Err(InvalidIdFormat::Separator { position: 1 }));
 ```
 
-CI runs all but `sync-fixtures` on every push, against the pinned sources; a weekly job runs
-`spec-sync --latest` and `errata --upstream`, so an upstream edit or fix fails a build rather than
-going unnoticed. `dead-config` fails the build if a public field of `Quirks`, `ClientConfig`,
-`RetryPolicy`, `ServerConfig`, `PricingPolicy` or `UrlPolicy` is only ever *assigned* and never
-read.
+Both deserialise through `parse`, so a whitelist file loads into a `HashSet<ContractIdParts>`
+([eMAIDs and EVSE IDs](https://hupe1980.github.io/ocpi-kit/docs/concepts/identifiers/)).
 
 ## How it is verified
 
-* **Censuses** against the specification's own tables: every object's fields, every enum's
-  values, every field's cardinality and length — and every field reaching `Validate`.
-* **Round-trip of every example the specification ships** — all 279, across five corpora, each
-  with a recorded expectation. Where the spec's own example is wrong, the test asserts it *still*
-  fails, so an upstream fix surfaces.
-* **Property tests** for the laws the crate relies on — `Eq`/`Hash`/`Ord` agreement on
-  case-insensitive identifiers, merge-patch idempotence, exact decimals across the JSON boundary,
-  conversion round-trips, the pricing invariants under all three readings of `tax_included` — and
-  **panic-freedom** for every parser a peer controls the input of.
-* **Fuzzing, seeded from the 279 examples.** Seven libFuzzer targets: the decoders, the merge
-  patch, the version bridge, the pricing engine, the headers and the identifier parsers.
-* **Mutation testing** over the pricing engine, with one test per inclusive or exclusive bound the
-  specification names.
-* **No silent drop.** Every leaf a 2.3.0 → 2.2.1 downgrade does not carry must be *named* in the
-  loss report.
-* **Misbehaving mock peers** — OCPI 3.0 only, self-referencing pagination, a `2003` inside a `200`,
-  a 503 on a write that must not be retried.
-* **Two versions on one socket**: one set of handlers served as 2.3.0 and 2.2.1, a client on a 2.2.1
-  peer, and a hub relaying between them, asserting on the JSON that crossed the wire.
-* **A real hub relaying to real downstream servers**, asserting on the routing headers they
-  *received*.
-* **Snapshots** of what a person reads: pagination headers, the error vocabulary, a priced session.
-* **The conformance runner** pointed at this crate's own server and at `ocpi serve-mock`.
+Every public item names the specification anchor it implements (`Spec: 2.3.0 §…`), and CI checks
+the crate against **pinned** specification sources: every object's fields, every enum's values,
+every field's cardinality and length, and all 279 of the specification's own examples, each with a
+recorded expectation. A weekly job fails when an upstream branch moves.
 
-Plus Clippy at `pedantic` with `-D warnings`, every feature and every pair of layer features
-compiled, `cargo deny`, and benchmarks: exact arithmetic is about 9× slower than `f64`, and a
-thousand decimal additions still cost under 2% of decoding the page they arrived on
-([numbers](https://hupe1980.github.io/ocpi-kit/docs/reference/verification/#what-the-guarantees-cost)).
+On top: property tests for the laws the crate relies on, seven fuzz targets seeded from the
+examples, mutation testing over the pricing engine, misbehaving mock peers, a hub relaying to real
+servers asserting on the headers they received, and the conformance runner pointed at this crate's
+own server. Clippy `pedantic`, every feature pair, `cargo deny`. Exact arithmetic costs about 9× an
+`f64` add, under 2% of decoding the page it arrived on.
+See [how it is verified](https://hupe1980.github.io/ocpi-kit/docs/reference/verification/) and
+[spec traceability](https://hupe1980.github.io/ocpi-kit/docs/reference/traceability/).
 
 ## Documentation
 
 * [API documentation](https://docs.rs/ocpi-kit) — every item, with the spec anchor it implements
 * [Reading a CDR](https://hupe1980.github.io/ocpi-kit/docs/concepts/reading-a-cdr/) — period
   boundaries, signed metering data, token identity and delivery latency
+* [eMAIDs and EVSE IDs](https://hupe1980.github.io/ocpi-kit/docs/concepts/identifiers/) — the
+  formats, the check character, and why an id is refused
 * [The guide](https://hupe1980.github.io/ocpi-kit/docs/) — the protocol in brief, concepts,
   per-layer walkthroughs, [interop notes](https://hupe1980.github.io/ocpi-kit/docs/reference/interop/),
   [how this is verified](https://hupe1980.github.io/ocpi-kit/docs/reference/verification/), the

@@ -165,10 +165,17 @@ pub enum InvalidIdFormat {
     },
     /// The country code is not two letters.
     Country,
-    /// A separator outside a section boundary, missing at one, or two different separators.
-    Separators,
+    /// A separator where none may stand: inside a section, or a second one at a boundary.
+    Separator {
+        /// Its zero-based position, in characters.
+        position: usize,
+    },
+    /// An eMAID with a separator at some section boundaries but not all, or two kinds of separator.
+    SeparatorLayout,
     /// An EVSE ID without the `E` type marker after the operator.
     TypeMarker,
+    /// An EVSE ID whose outlet id, after the `E`, has no letter or digit.
+    EmptyOutlet,
     /// The check character does not match the one computed from the id.
     CheckCharacter {
         /// The check character the id should end in.
@@ -184,8 +191,12 @@ impl fmt::Display for InvalidIdFormat {
             Self::Length { found } => write!(f, "wrong length: {found} characters"),
             Self::Character { position } => write!(f, "character at position {position} is not A–Z or 0–9"),
             Self::Country => f.write_str("country code is not two letters"),
-            Self::Separators => f.write_str("separators must be at every section boundary or nowhere"),
+            Self::Separator { position } => write!(f, "unexpected separator at position {position}"),
+            Self::SeparatorLayout => {
+                f.write_str("an eMAID has the same separator at every section boundary, or none")
+            }
             Self::TypeMarker => f.write_str("missing the `E` type marker after the operator"),
+            Self::EmptyOutlet => f.write_str("the outlet id after the `E` has no letter or digit"),
             Self::CheckCharacter { expected, found } => {
                 write!(f, "check character is {found:?}, expected {expected:?}")
             }
@@ -211,9 +222,15 @@ impl std::error::Error for InvalidIdFormat {}
 /// assert_eq!(evse, "nltnme1234".parse()?);
 /// assert_eq!(evse.to_string(), "NLTNME1234");
 ///
-/// assert_eq!(EvseIdParts::parse("N*LTNM*E1"), Err(InvalidIdFormat::Separators));
+/// // `*` splits the country code, and an outlet of separators names nothing.
+/// assert_eq!(EvseIdParts::parse("N*LTNM*E1"), Err(InvalidIdFormat::Separator { position: 1 }));
+/// assert_eq!(EvseIdParts::parse("NL*TNM*E*"), Err(InvalidIdFormat::EmptyOutlet));
 /// # Ok::<(), InvalidIdFormat>(())
 /// ```
+///
+/// With serde, it serialises as the compact form and deserialises through [`parse`](Self::parse):
+/// use it in configuration and lookup tables. Wire models keep `evse_id` an [`EvseId`] string, so
+/// one malformed id does not fail a peer's page.
 ///
 /// Spec: 2.3.0 §mod_locations_evse_object — `evse_id`
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -251,7 +268,7 @@ impl EvseIdParts {
         section(operator, at)?;
         match b.get(i) {
             None => return Err(InvalidIdFormat::Length { found: b.len() }),
-            Some(b'*') => return Err(InvalidIdFormat::Separators),
+            Some(b'*') => return Err(InvalidIdFormat::Separator { position: i }),
             Some(b'E' | b'e') => i += 1,
             Some(_) => return Err(InvalidIdFormat::TypeMarker),
         }
@@ -259,11 +276,12 @@ impl EvseIdParts {
         if let Some(p) = outlet.iter().position(|c| !c.is_ascii_alphanumeric() && *c != b'*') {
             return Err(InvalidIdFormat::Character { position: i + p });
         }
-        if outlet.is_empty() || outlet.len() > 30 {
-            return Err(InvalidIdFormat::Length { found: b.len() });
-        }
+        // Empty, or separators only: a `*` carries no meaning, so this names no outlet.
         if outlet.iter().all(|c| *c == b'*') {
-            return Err(InvalidIdFormat::Separators);
+            return Err(InvalidIdFormat::EmptyOutlet);
+        }
+        if outlet.len() > 30 {
+            return Err(InvalidIdFormat::Length { found: b.len() });
         }
         Ok(Self {
             country_code: upper(country),
@@ -363,8 +381,22 @@ impl fmt::Display for EvseIdParts {
 ///     ContractIdParts::parse("DE-8AA-CA2B3C4D5-X"),
 ///     Err(InvalidIdFormat::CheckCharacter { expected: 'L', found: 'X' }),
 /// );
-/// assert_eq!(ContractIdParts::parse("some-internal-id"), Err(InvalidIdFormat::Separators));
+/// assert_eq!(ContractIdParts::parse("some-internal-id"), Err(InvalidIdFormat::SeparatorLayout));
 /// # Ok::<(), InvalidIdFormat>(())
+/// ```
+///
+/// A whitelist file deserialises straight into parsed ids (compact form when written back); a
+/// malformed entry fails the load with its reason. Wire models keep `contract_id` a
+/// [`ContractId`] string.
+///
+/// ```
+/// # use std::collections::HashSet;
+/// # use ocpi_kit::types::ContractIdParts;
+/// let whitelist: HashSet<ContractIdParts> =
+///     serde_json::from_str(r#"["DE-8AA-CA2B3C4D5-L", "de8aaca2b3c4d5"]"#)?;
+/// assert_eq!(whitelist.len(), 1);
+/// assert_eq!(serde_json::to_string(&whitelist)?, r#"["DE8AACA2B3C4D5L"]"#);
+/// # Ok::<(), serde_json::Error>(())
 /// ```
 ///
 /// Spec: 2.3.0 §mod_tokens_token_object — `contract_id`
@@ -388,16 +420,16 @@ impl ContractIdParts {
             let boundaries: &[usize] = match b.len() {
                 16 => &[2, 6],
                 18 => &[2, 6, 16],
-                _ => return Err(InvalidIdFormat::Separators),
+                _ => return Err(InvalidIdFormat::SeparatorLayout),
             };
             let mut n = 0;
             for (i, &c) in b.iter().enumerate() {
                 if boundaries.contains(&i) {
                     if c != sep {
-                        return Err(InvalidIdFormat::Separators);
+                        return Err(InvalidIdFormat::SeparatorLayout);
                     }
                 } else if is_separator(c) {
-                    return Err(InvalidIdFormat::Separators);
+                    return Err(InvalidIdFormat::Separator { position: i });
                 } else {
                     compact[n] = c;
                     n += 1;
@@ -510,6 +542,27 @@ impl fmt::Display for ContractIdParts {
     }
 }
 
+/// Serialises as the compact form and deserialises through `parse`; the error names the reason,
+/// never the id.
+macro_rules! serde_via_parse {
+    ($($ty:ty),*) => {$(
+        impl Serialize for $ty {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_str(self)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let text = String::deserialize(deserializer)?;
+                Self::parse(&text).map_err(serde::de::Error::custom)
+            }
+        }
+    )*};
+}
+
+serde_via_parse!(EvseIdParts, ContractIdParts);
+
 fn is_separator(c: u8) -> bool {
     c == b'-' || c == b'*'
 }
@@ -525,7 +578,7 @@ fn ascii(id: &str) -> Result<&[u8], InvalidIdFormat> {
 /// An EVSE section: alphanumerics only; a `*` in it is a misplaced separator.
 fn section(bytes: &[u8], offset: usize) -> Result<(), InvalidIdFormat> {
     match bytes.iter().position(|c| !c.is_ascii_alphanumeric()) {
-        Some(i) if bytes[i] == b'*' => Err(InvalidIdFormat::Separators),
+        Some(i) if bytes[i] == b'*' => Err(InvalidIdFormat::Separator { position: offset + i }),
         Some(i) => Err(InvalidIdFormat::Character { position: offset + i }),
         None => Ok(()),
     }
@@ -622,12 +675,8 @@ mod tests {
         for id in ["NL*TNME1234", "NLTNM*E1234", "NLTNME*12*34*"] {
             assert_eq!(EvseIdParts::parse(id).unwrap(), sep, "{id}");
         }
-        for id in ["N*LTNM*E1", "NLT*NM*E1", "***NLTNME1", "NL**TNM*E1", "NL*TNM**E1", "NL*TNM*E*"] {
-            assert_eq!(EvseIdParts::parse(id), Err(InvalidIdFormat::Separators), "{id}");
-        }
         assert_eq!(EvseIdParts::parse("NL*TNM*X1234"), Err(InvalidIdFormat::TypeMarker));
         assert_eq!(EvseIdParts::parse("12*TNM*E1"), Err(InvalidIdFormat::Country));
-        assert_eq!(EvseIdParts::parse("NL*TNM*E"), Err(InvalidIdFormat::Length { found: 8 }));
         assert!(matches!(
             EvseIdParts::parse(&format!("NLTNME{}", "1".repeat(31))),
             Err(InvalidIdFormat::Length { .. })
@@ -635,6 +684,49 @@ mod tests {
         assert_eq!(EvseIdParts::parse("NL*TNM*E1-2"), Err(InvalidIdFormat::Character { position: 9 }));
         assert!(EvseIdParts::parse("").is_err());
         assert!(EvseIdParts::parse("some-internal-id").is_err());
+    }
+
+    /// emob's three-crate probe (2026-12-06): the right ids were refused for the wrong reasons.
+    #[test]
+    fn evse_refusals_name_the_rule_and_position() {
+        for (id, position) in
+            [("N*LTNM*E1", 1), ("NLT*NM*E1", 3), ("***NLTNME1", 0), ("NL**TNM*E1", 3), ("NL*TNM**E1", 7)]
+        {
+            assert_eq!(EvseIdParts::parse(id), Err(InvalidIdFormat::Separator { position }), "{id}");
+        }
+        for id in ["NL*TNM*E", "NL*TNM*E*", "NL*TNM*E***", "DEAB7E***", "DE*AB7*E*"] {
+            assert_eq!(EvseIdParts::parse(id), Err(InvalidIdFormat::EmptyOutlet), "{id}");
+        }
+        // Each boundary `*` is optional on its own, so no EVSE refusal states the eMAID's rule.
+        for id in ["DE*AB7E1", "DEAB7*E1", "NLTNME1*", "deab7e1"] {
+            assert!(EvseIdParts::parse(id).is_ok(), "{id}");
+        }
+        for id in ["N*LTNM*E1", "NL*TNM**E1", "NL*TNM*E*", "NL*TNM*X1", "NLTNM"] {
+            let reason = EvseIdParts::parse(id).unwrap_err().to_string();
+            assert!(!reason.contains("eMAID") && !reason.contains("boundary"), "{id}: {reason}");
+        }
+    }
+
+    #[test]
+    fn a_whitelist_round_trips_through_json() {
+        let whitelist: std::collections::HashSet<ContractIdParts> =
+            serde_json::from_str(r#"["DE-8AA-CA2B3C4D5-L", "de8aaca2b3c4d5"]"#).unwrap();
+        assert_eq!(whitelist.len(), 1);
+        assert!(whitelist.contains(&ContractIdParts::parse("DE8AACA2B3C4D5L").unwrap()));
+        assert_eq!(serde_json::to_string(&whitelist).unwrap(), r#"["DE8AACA2B3C4D5L"]"#);
+
+        let evse: Vec<EvseIdParts> = serde_json::from_str(r#"["NL*TNM*E12*34"]"#).unwrap();
+        assert_eq!(serde_json::to_string(&evse).unwrap(), r#"["NLTNME1234"]"#);
+        let error = serde_json::from_str::<Vec<EvseIdParts>>(r#"["NL*TNM*E*"]"#).unwrap_err();
+        assert!(error.to_string().contains(&InvalidIdFormat::EmptyOutlet.to_string()), "{error}");
+    }
+
+    #[test]
+    fn a_load_error_names_the_reason_not_the_id() {
+        let error = serde_json::from_str::<Vec<ContractIdParts>>(r#"["DE-8AA-CA2B3C4D5-X"]"#).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("check character"), "{text}");
+        assert!(!text.contains("CA2B3C4D5"), "{text}");
     }
 
     /// The vectors published with two independent implementations (go-mobilityid, mobilityid).
@@ -703,11 +795,13 @@ mod tests {
             "DE8AA-CA2B3C4D5",
             "DE-8AA*CA2B3C4D5",
             "DE-8AA-CA2B3C4D5L",
-            "DE-8AA-CA2B3C4D5--",
             "loyalty-99310000",
             "loyalty-9931",
         ] {
-            assert_eq!(ContractIdParts::parse(id), Err(InvalidIdFormat::Separators), "{id}");
+            assert_eq!(ContractIdParts::parse(id), Err(InvalidIdFormat::SeparatorLayout), "{id}");
+        }
+        for (id, position) in [("DE-8AA-CA2B3C4D5--", 17), ("DE-8AA-CA2B-C4D5", 11)] {
+            assert_eq!(ContractIdParts::parse(id), Err(InvalidIdFormat::Separator { position }), "{id}");
         }
         assert_eq!(ContractIdParts::parse("DE8AA"), Err(InvalidIdFormat::Length { found: 5 }));
         assert_eq!(ContractIdParts::parse("12-8AA-CA2B3C4D5"), Err(InvalidIdFormat::Country));
@@ -737,8 +831,10 @@ mod tests {
             InvalidIdFormat::Length { found: 3 },
             InvalidIdFormat::Character { position: 4 },
             InvalidIdFormat::Country,
-            InvalidIdFormat::Separators,
+            InvalidIdFormat::Separator { position: 2 },
+            InvalidIdFormat::SeparatorLayout,
             InvalidIdFormat::TypeMarker,
+            InvalidIdFormat::EmptyOutlet,
             InvalidIdFormat::CheckCharacter { expected: 'L', found: 'X' },
         ] {
             let text = e.to_string();

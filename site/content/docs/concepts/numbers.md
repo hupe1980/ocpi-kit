@@ -20,7 +20,7 @@ let sum: Number = ["0.1", "0.2"].into_iter().map(|s| s.parse().unwrap()).sum();
 assert_eq!(sum.to_string(), "0.3");   // exactly, not 0.30000000000000004
 ```
 
-Every other Rust OCPI type set models `number` as `f64`. This one does not, and
+No OCPI `number` in this crate is an `f64`, and
 `cargo run -p xtask -- no-floats` fails the build if a float appears in the wire models or the
 pricing engine. The single documented exception is the JSON boundary itself.
 

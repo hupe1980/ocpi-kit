@@ -904,4 +904,32 @@ proptest! {
             prop_assert_eq!(EvseIdParts::parse(&id.to_separated()).unwrap(), id);
         }
     }
+
+    /// Loading from JSON is `parse`, and every position a refusal names is inside the input.
+    #[test]
+    fn deserialising_an_identifier_is_parsing_it(text in "[A-Za-z0-9*é-]{0,24}") {
+        use ocpi_kit::types::{ContractIdParts, EvseIdParts, InvalidIdFormat};
+        let json = serde_json::to_string(&text).unwrap();
+        let chars = text.chars().count();
+        let inside = |e: &InvalidIdFormat| match e {
+            InvalidIdFormat::Separator { position } | InvalidIdFormat::Character { position } => *position < chars,
+            _ => true,
+        };
+
+        let parsed = EvseIdParts::parse(&text);
+        let loaded = serde_json::from_str::<EvseIdParts>(&json);
+        prop_assert_eq!(parsed.as_ref().ok(), loaded.as_ref().ok());
+        if let Err(e) = &parsed {
+            prop_assert!(inside(e), "{text:?}: {e:?}");
+            prop_assert!(loaded.unwrap_err().to_string().starts_with(&e.to_string()));
+        }
+
+        let parsed = ContractIdParts::parse(&text);
+        let loaded = serde_json::from_str::<ContractIdParts>(&json);
+        prop_assert_eq!(parsed.as_ref().ok(), loaded.as_ref().ok());
+        if let Err(e) = &parsed {
+            prop_assert!(inside(e), "{text:?}: {e:?}");
+            prop_assert!(loaded.unwrap_err().to_string().starts_with(&e.to_string()));
+        }
+    }
 }
