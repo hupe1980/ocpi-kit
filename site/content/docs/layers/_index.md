@@ -2,7 +2,7 @@
 title = "Layers"
 weight = 30
 sort_by = "weight"
-description = "Transport, client, server, hub, tariffs, the conformance runner and the testkit — what each one does for you."
+description = "The layers of ocpi-kit: OCPI transport, async client, axum server, roaming hub, tariff engine, conformance runner and testkit."
 template = "section.html"
 page_template = "page.html"
 +++

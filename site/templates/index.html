@@ -158,4 +158,30 @@
     <a class="btn" href="{{ get_url(path='@/docs/reference/verification.md') }}">How it is verified</a>
   </p>
 </section>
+<section class="faq" aria-labelledby="faq-h">
+  <h2 id="faq-h" class="section-title">Questions</h2>
+  <div class="faq-list">
+    {%- for item in section.extra.faq %}
+    <details>
+      <summary>{{ item.q }}</summary>
+      <p>{{ item.a | markdown(inline=true) | safe }}</p>
+    </details>
+    {%- endfor %}
+  </div>
+</section>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+    {%- for item in section.extra.faq %}
+    {
+      "@type": "Question",
+      "name": {{ item.q | json_encode | safe }},
+      "acceptedAnswer": { "@type": "Answer", "text": {{ item.a | markdown(inline=true) | striptags | json_encode | safe }} }
+    }{% if not loop.last %},{% endif %}
+    {%- endfor %}
+  ]
+}
+</script>
 {% endblock %}

@@ -1,7 +1,7 @@
 +++
 title = "Reading a CDR"
 weight = 60
-description = "Period boundaries, signed metering data, token identity and delivery latency — the four things a CDR consumer has to get right."
+description = "Reading an OCPI CDR correctly: charging period boundaries, signed metering data, token and eMAID identity, and delivery latency."
 +++
 
 A CDR is the billing record: *"Because a CDR is for billing purposes, it cannot be changed or
@@ -70,18 +70,19 @@ case-insensitive — `Eq` and `Hash` follow, and an RFID UID keyed in a `HashMap
 deterministically with no work on your part. See [Parse, validate,
 construct](@/docs/concepts/parse-validate-construct.md).
 
-**`contract_id` needs normalising, and case-folding is not enough.** The recommended format is an
-eMI3/IDACS eMAID, whose separators are optional and all-or-nothing: `DE-8AA-CA2B3C4D5-N` and
-`DE8AACA2B3C4D5N` are the same contract, and comparing the strings says they are not.
+**`contract_id` needs parsing, and case-folding is not enough.** The recommended format is the
+eMI3/IDACS eMAID, which may be written with or without separators and with or without its check
+character: `DE8AACA2B3C4D5`, `DE-8AA-CA2B3C4D5-L` and `de8aaca2b3c4d5l` are one contract. Key the
+whitelist on the parsed value:
 
 ```rust
-let key = ContractIdParts::normalise(cdr.cdr_token.contract_id.as_str());
+let key: Result<ContractIdParts, _> = cdr.cdr_token.contract_id.as_str().parse();
 ```
 
-`None` means the id does not follow the format, which an eMSP is free to do — treat that as "not
-comparable", not as "no match". The format has no marker, so any string of the right shape parses;
-[the API docs](https://docs.rs/ocpi-kit/latest/ocpi_kit/types/index.html) are
-blunt about what that does and does not tell you.
+Equal contracts are equal values with equal hashes, printing `DE8AACA2B3C4D5L`. A written check
+character is verified, so `DE-8AA-CA2B3C4D5-X` is refused rather than matched. An `Err` names why
+the id is not an eMAID. OCPI only *recommends* the format, so treat it as "not comparable", not as
+"no match".
 
 **`auth_method` is not part of the identity.** It records *how* the session was authorised —
 `AUTH_REQUEST`, `COMMAND`, `WHITELIST` — not what the token is. The discriminator you want is

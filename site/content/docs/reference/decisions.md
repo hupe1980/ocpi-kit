@@ -1,11 +1,11 @@
 +++
 title = "Design decisions"
 weight = 35
-description = "Why ocpi-kit is shaped the way it is: the choices the specification leaves open, and the ones it does not make at all."
+description = "Why the ocpi-kit Rust crate is shaped as it is: each choice the OCPI specification leaves open, with its reasoning."
 +++
 
-OCPI leaves a good deal to the implementer. Every choice this crate made in that space is recorded
-here with its reasoning. Where the specification is at fault rather than merely quiet, the entry is
+The choices `ocpi-kit` makes where OCPI leaves the decision to the implementer, each with its
+reasoning. Where the specification is at fault rather than merely quiet, the entry is
 in [Spec errata](@/docs/reference/errata.md) instead.
 
 ## Types
@@ -117,9 +117,8 @@ is the one that adds up to what the price component states — which is the numb
 quoted.
 
 **Only an element that carries a `reservation` restriction prices reserved time.** *"When this
-field is present, the TariffElement describes reservation costs."* An unrestricted fallback used
-to price it too, which contradicted the treatment of every other non-reservation element. Reserved
-time nothing prices is free, with a note — the specification's own answer for an unpriced
+field is present, the TariffElement describes reservation costs."* An unrestricted fallback does
+not price it either. Reserved time nothing prices is free, with a note — the specification's own answer for an unpriced
 dimension, and the one that does not bill a driver at a rate the CPO never published.
 
 **A quantity is rounded to a millionth of a unit before `step_size` is applied.** 35 minutes is
@@ -134,6 +133,23 @@ value instead of taking down the run.
 `lint()` answers whether the Tariff says what its author meant. Both are needed, and merging them
 would make one of the two answers unusable — a lint finding must not stop a conformant object
 being accepted.
+
+**Default rounding is half away from zero, applied at the component and then summed.** The
+specification says nothing about rounding on purpose. `PricingPolicy` carries the choice and
+`CostBreakdown` records what was applied, and the specification's own worked tariff examples pass
+with the default.
+
+**`PricingPolicy` separates reported precision from monetary precision.** A duration in hours is a
+repeating decimal, so a verbatim measurement is a number JSON cannot hold. `quantity_decimals` is
+what the breakdown *says* was measured; money is computed from the exact quantity regardless.
+
+**A period that outlasts its price is priced, not refused.** Erroring out would leave the party with
+no number at all for a CDR a partner has already invoiced. The rate that applied when the period
+began is the only defensible answer from the data, and the note is what makes it reviewable.
+
+**A `PricingNote` carries a code, not just a sentence.** A reconciliation pipeline has to be able to
+ask "how many CDRs this month span a price change?", and grepping English is not a way to do that.
+See [Tariffs](@/docs/layers/tariffs.md).
 
 ## Server
 
@@ -166,8 +182,8 @@ the latter; its envelope carries `2000`, as an answered `4xx` does. Inside a `20
 not tell "not now" from a judgement on the request. The limiter itself is the deployment's.
 
 **Entitlement is a party in a role.** The handshake declares roles, not parties, and `NL/TNM` may
-be a CPO and an eMSP at once. Keeping only the party made every integrator keep a second copy and
-made a hub count such a party twice.
+be a CPO and an eMSP at once. Keeping only the party would make every integrator keep a second
+copy, and a hub count such a party twice.
 
 ## Hub
 
@@ -194,25 +210,6 @@ the nearest one. `OcpiError::NotRoutable` carries the specification's own advice
 **A crossing this build cannot translate is refused rather than relayed**, by default. Handing a
 2.1.1 object to a 2.3.0 party produces a document the receiver misreads rather than rejects.
 `Unbridgeable::RelayVerbatim` is there for a hub that is deliberately a pipe.
-
-## Tariffs
-
-**Default rounding is half away from zero, applied at the component and then summed.** The
-specification says nothing about rounding on purpose. `PricingPolicy` carries the choice and
-`CostBreakdown` records what was applied, and the specification's own worked tariff examples pass
-with the default.
-
-**`PricingPolicy` separates reported precision from monetary precision.** A duration in hours is a
-repeating decimal, so a verbatim measurement is a number JSON cannot hold. `quantity_decimals` is
-what the breakdown *says* was measured; money is computed from the exact quantity regardless.
-
-**A period that outlasts its price is priced, not refused.** Erroring out would leave the party with
-no number at all for a CDR a partner has already invoiced. The rate that applied when the period
-began is the only defensible answer from the data, and the note is what makes it reviewable.
-
-**A `PricingNote` carries a code, not just a sentence.** A reconciliation pipeline has to be able to
-ask "how many CDRs this month span a price change?", and grepping English is not a way to do that.
-See [Tariffs](@/docs/layers/tariffs.md).
 
 ## Verification and packaging
 

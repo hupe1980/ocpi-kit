@@ -1,5 +1,14 @@
 +++
 title = "ocpi-kit — OCPI for Rust"
-description = "A Rust toolkit for OCPI (Open Charge Point Interface): spec-exact wire models for OCPI 2.3.0, 2.2.1 and 2.1.1, transport, async client, axum server, roaming hub, and an auditable tariff engine."
+description = "A Rust library for OCPI (Open Charge Point Interface) 2.3.0, 2.2.1 and 2.1.1: exact wire models, async client, axum server, roaming hub and an auditable tariff engine."
 template = "index.html"
+
+[extra]
+faq = [
+  { q = "Is there an OCPI library for Rust?", a = "Yes. `ocpi-kit` models OCPI 2.3.0 (with the Bookings and Payments branches), 2.2.1 and 2.1.1, and adds the transport envelope, an async client, an `axum` server, roaming-hub routing and a tariff engine behind cargo features. Install it with `cargo add ocpi-kit`." },
+  { q = "Which OCPI versions does ocpi-kit support?", a = "It models 2.3.0, 2.2.1 and 2.1.1. The client, server and hub are written against 2.3.0 and translate to a 2.2.1 peer at the wire, reporting anything that could not cross. OCPI 3.0 is unreleased and not modelled; `ocpi lint --profile ocpi3` reports every tariff `step_size` OCPI 3.0 drops." },
+  { q = "Why does ocpi-kit not use floats for prices?", a = "A binary float cannot represent `0.10` exactly, and OCPI prices are money. Every OCPI `number` is an exact decimal, and CI fails on any float in the wire models or the pricing engine." },
+  { q = "How do I match an eMAID contract ID in a whitelist?", a = "Parse it: `\"DE-8AA-CA2B3C4D5-L\".parse::<ContractIdParts>()`. Every spelling of one contract (separators, case, with or without the check character) is one equal value, and a wrong check character is refused." },
+  { q = "How do I calculate what a charging session cost?", a = "The `tariffs` feature prices a CDR or Session against its Tariff and returns a `CostBreakdown`: which quantity was billed per dimension, what `step_size` did, and which element priced it, in exact decimals." },
+]
 +++

@@ -1,7 +1,7 @@
 +++
 title = "Testkit"
 weight = 70
-description = "Sample objects, in-memory stores, and a conformant OCPI party you can point a partner's client at."
+description = "The ocpi-kit testkit: validated OCPI sample objects, in-memory stores with spec-accurate pagination, and MockPeer, a conformant party."
 +++
 
 The `testkit` feature is the scaffolding every OCPI integration builds and nobody wants to

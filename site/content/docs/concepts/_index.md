@@ -2,7 +2,7 @@
 title = "Concepts"
 weight = 20
 sort_by = "weight"
-description = "The ideas the crate is built on: how it parses, how it validates, how it handles money, enums, extensions and versions — and what a CDR consumer has to get right."
+description = "The ideas behind the ocpi-kit Rust crate: parsing, validation, exact money, OCPI enums, extensions, versions and reading CDRs."
 template = "section.html"
 page_template = "page.html"
 +++

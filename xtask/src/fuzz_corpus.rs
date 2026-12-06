@@ -45,11 +45,12 @@ pub fn seed(root: &Path) -> Result<bool, Failure> {
     written += write_each(&corpus.join("patch"), &pairs(&locations, &patches))?;
     written += write_each(&corpus.join("pricing"), &pairs(&cdrs, &tariffs))?;
     written += write_each(&corpus.join("headers"), &headers())?;
+    written += write_each(&corpus.join("ids"), &ids())?;
 
     println!("{written} seed(s) written under {}", corpus.display());
     println!(
         "run one with:  cd fuzz && cargo +nightly fuzz run <target> -- -max_total_time=300\n\
-         targets: wire, envelope, bridge, patch, pricing, headers"
+         targets: wire, envelope, bridge, patch, pricing, headers, ids"
     );
     Ok(true)
 }
@@ -131,6 +132,20 @@ fn headers() -> Vec<(String, Vec<u8>)> {
         ("link_two", "<https://a.example/x>; rel=\"prev\", <https://b.example/y>; rel=\"next\""),
         ("page_query", "offset=50&limit=100&date_from=2024-03-01T10:00:00Z&date_to=2024-03-02T00:00:00Z"),
         ("count", "12345"),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_owned(), value.as_bytes().to_vec()))
+    .collect()
+}
+
+fn ids() -> Vec<(String, Vec<u8>)> {
+    [
+        ("emaid_compact", "DE8AACA2B3C4D5L"),
+        ("emaid_no_check", "DE8AACA2B3C4D5"),
+        ("emaid_separated", "DE-8AA-CA2B3C4D5-L"),
+        ("emaid_star", "DE*8AA*CA2B3C4D5*L"),
+        ("evse_compact", "NLTNME1234"),
+        ("evse_separated", "NL*TNM*E12*34"),
     ]
     .into_iter()
     .map(|(name, value)| (name.to_owned(), value.as_bytes().to_vec()))

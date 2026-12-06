@@ -1,7 +1,7 @@
 +++
 title = "Server"
 weight = 30
-description = "An axum router driven by one trait per OCPI module and interface, with discovery generated from what you mounted."
+description = "The ocpi-kit OCPI server: an axum router with one trait per module and interface, discovery generated from what is mounted, 2.2.1 from 2.3.0."
 +++
 
 An OCPI server: one trait per module and interface, mounted onto an `axum::Router`.
@@ -21,8 +21,7 @@ You implement the traits; the router does the protocol.
 There is a trait — usually two, one per interface — for every module the crate models a protocol
 for: Credentials, Locations, Sessions, CDRs, Tariffs, Tokens, Commands, Charging Profiles,
 Payments (with the `payments` feature) and Hub Client Info. `/versions` and the version-details
-endpoint are generated, not
-implemented.
+endpoint are generated, not implemented.
 
 ## What the router takes care of
 
@@ -78,7 +77,7 @@ that only *labelled* itself 2.2.1 would be sending a document that version does 
 The middleware is installed only when there is a translation to make, so a canonical router pays
 nothing. A PATCH writing a field the versions disagree about is refused with the specification's
 GET → PUT recovery rather than misapplied, and `build()` panics on a version this build cannot
-write — today, anything but 2.3.0 or 2.2.1.
+write — anything but 2.3.0 or 2.2.1.
 
 ## Asynchronous results, and the URL that has to carry the distinction
 

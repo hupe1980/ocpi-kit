@@ -1,7 +1,7 @@
 +++
 title = "Hub"
 weight = 40
-description = "Routing, broadcast push, open routing, GET All, and bridging messages between OCPI versions."
+description = "Building an OCPI roaming hub in Rust with ocpi-kit: routing scenarios, broadcast push, GET All, and bridging between OCPI versions."
 +++
 
 Routing, broadcast push, open routing, GET All, and version bridging — the thing that sits between

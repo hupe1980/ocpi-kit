@@ -40,8 +40,8 @@ pub use datetime::{DateTime, InvalidDateTime};
 pub use display_text::DisplayText;
 pub use extensions::Extensions;
 pub use ids::{
-    ContractId, ContractIdParts, CountryCode, CountryCodeExt, Currency, EvseId, EvseIdParts, InvalidPartyRef,
-    PartyId, PartyRef,
+    ContractId, ContractIdParts, CountryCode, CountryCodeExt, Currency, EvseId, EvseIdParts, InvalidIdFormat,
+    InvalidPartyRef, PartyId, PartyRef,
 };
 pub use local::{InvalidLocalDate, InvalidLocalTime, LocalDate, LocalParts, LocalTime};
 pub use number::{InvalidNumber, Number};

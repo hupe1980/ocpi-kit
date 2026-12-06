@@ -64,3 +64,10 @@ path = "fuzz_targets/headers.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ids"
+path = "fuzz_targets/ids.rs"
+test = false
+doc = false
+bench = false

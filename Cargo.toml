@@ -6,7 +6,7 @@ default-members = ["."]
 
 [package]
 name = "ocpi-kit"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.96"
 description = "OCPI (Open Charge Point Interface) toolkit for EV roaming: spec-exact typed models for OCPI 2.3.0 / 2.2.1 / 2.1.1, transport envelope, client, server and hub building blocks, and an auditable tariff engine."
@@ -14,7 +14,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/hupe1980/ocpi-kit"
 documentation = "https://docs.rs/ocpi-kit"
 readme = "README.md"
-keywords = ["ocpi", "ev", "charging", "roaming", "emobility"]
+keywords = ["ocpi", "ev-charging", "emobility", "roaming", "emaid"]
 categories = ["network-programming", "web-programming", "api-bindings"]
 exclude = ["/concepts", "/specs", "/.specify", "/.claude", "/scripts", "/.github", "/site", "/xtask", "/fuzz"]
 

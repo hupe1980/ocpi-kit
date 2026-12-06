@@ -842,3 +842,66 @@ mod bridge_robustness {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Identifiers
+// ---------------------------------------------------------------------------------------------
+
+/// Upper- or lower-cases each ASCII character according to the matching bit.
+fn recase(text: &str, mask: u64) -> String {
+    text.chars()
+        .enumerate()
+        .map(|(i, c)| if mask >> (i % 64) & 1 == 1 { c.to_ascii_lowercase() } else { c })
+        .collect()
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// A whitelist keyed on the parsed eMAID finds every legitimate spelling of one contract.
+    #[test]
+    fn every_spelling_of_an_emaid_is_one_value(
+        country in "[A-Z]{2}",
+        provider in "[A-Z0-9]{3}",
+        instance in "[A-Z0-9]{9}",
+        mask in any::<u64>(),
+    ) {
+        use ocpi_kit::types::ContractIdParts;
+        let id = ContractIdParts::parse(&format!("{country}{provider}{instance}")).unwrap();
+        let check = id.check_character();
+        for spelling in [
+            format!("{country}{provider}{instance}{check}"),
+            format!("{country}-{provider}-{instance}"),
+            format!("{country}-{provider}-{instance}-{check}"),
+            format!("{country}*{provider}*{instance}*{check}"),
+        ] {
+            let parsed = ContractIdParts::parse(&recase(&spelling, mask)).unwrap();
+            prop_assert_eq!(&parsed, &id);
+            prop_assert_eq!(hash_of(&parsed), hash_of(&id));
+        }
+        prop_assert_eq!(ContractIdParts::parse(&id.to_string()).unwrap(), id.clone());
+        prop_assert_eq!(ContractIdParts::parse(&id.to_separated()).unwrap(), id);
+    }
+
+    /// Any other check character is refused.
+    #[test]
+    fn only_the_computed_check_character_is_accepted(body in "[A-Z]{2}[A-Z0-9]{12}", check in "[A-Z0-9]") {
+        use ocpi_kit::types::ContractIdParts;
+        let expected = ContractIdParts::parse(&body).unwrap().check_character();
+        let result = ContractIdParts::parse(&format!("{body}{check}"));
+        prop_assert_eq!(result.is_ok(), check.starts_with(expected));
+    }
+
+    /// The parsers answer every input without panicking, and what they print parses back.
+    #[test]
+    fn identifier_parsing_never_panics(text in ".{0,24}") {
+        use ocpi_kit::types::{ContractIdParts, EvseIdParts};
+        if let Ok(id) = ContractIdParts::parse(&text) {
+            prop_assert_eq!(ContractIdParts::parse(&id.to_string()).unwrap(), id);
+        }
+        if let Ok(id) = EvseIdParts::parse(&text) {
+            prop_assert_eq!(EvseIdParts::parse(&id.to_string()).unwrap(), id.clone());
+            prop_assert_eq!(EvseIdParts::parse(&id.to_separated()).unwrap(), id);
+        }
+    }
+}

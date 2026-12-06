@@ -1,7 +1,7 @@
 +++
 title = "Client"
 weight = 20
-description = "An async OCPI client: the credentials handshake as a typestate, typed module clients and paginated crawls."
+description = "The ocpi-kit async OCPI client in Rust: the credentials handshake as a typestate, typed module clients, paginated crawls and retries."
 +++
 
 An async OCPI client over `reqwest`: the registration handshake as a typestate, typed module

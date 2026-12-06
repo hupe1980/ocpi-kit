@@ -1,17 +1,17 @@
 +++
 title = "How this crate is verified"
 weight = 10
-description = "Field census, fixture round-trips, property tests, misbehaving mock peers, and what the guarantees cost."
+description = "How the ocpi-kit Rust crate is tested against the OCPI spec: censuses, example round-trips, property tests, fuzzing, mock peers and benchmarks."
 +++
 
-Sixteen techniques, each catching a class of problem the others cannot.
+How `ocpi-kit` is checked against the OCPI specification, and what its guarantees cost at run
+time. Each technique below catches a class of problem the others cannot.
 
 ## The specification, pinned
 
-Everything below reads the OCPI sources, and OCPI is published under CC BY-ND 4.0 — so this
-repository does not vendor them. What it commits instead is `spec-sources.toml`, which names each
-release, its branch and its **commit**, and `spec-sources.lock`, a SHA-256 of all 479 files the
-censuses read.
+The OCPI sources are CC BY-ND 4.0, so the repository does not vendor them. It commits
+`spec-sources.toml`, naming each release, branch and **commit**, and `spec-sources.lock`, a SHA-256
+of all 479 files the censuses read.
 
 ```console
 $ cargo run -p xtask -- spec-sync --fetch    # materialise exactly those commits
@@ -20,12 +20,8 @@ $ cargo run -p xtask -- spec-sync --latest   # has upstream edited a released br
 ```
 
 CI runs the first two before the censuses, so every check below runs against known sources on
-every push.
-
-OCPI edits released branches **in place**, with no version bump: a module can move between 2.3.0
-core and a release branch under an unchanged version number. A crate written against the earlier
-layout compiles and passes its tests while being wrong about which release defines what, so a
-weekly job runs `--latest` and fails when a pinned branch moves.
+every push. OCPI edits released branches **in place**, so a weekly job runs `--latest` and fails
+when a pinned branch moves. See [Spec traceability](@/docs/reference/traceability.md).
 
 ## Field census against the specification's tables
 
@@ -57,12 +53,9 @@ of every enum, against the tables that define them.
 === payments branch ===    35
 ```
 
-A field census compares *names*. It says nothing about what may go in the field, and a missing
-enum value is the same defect hidden deeper — on a closed enum a conformant peer's object stops
-decoding; on an open one the value survives in `Custom(_)`, fails nothing, and silently never
-matches the variant somebody wrote a `match` arm for. A fixture round-trip cannot find it unless
-the specification happens to ship an example using that value, which for a 42-value enum it does
-not.
+A missing enum value stops a conformant peer's object decoding on a closed enum; on an open one
+the value survives in `Custom(_)` and silently never matches the `match` arm written for it. A
+fixture round-trip finds neither unless the specification ships an example using that value.
 
 ## Field-shape census against the same tables
 
@@ -109,12 +102,8 @@ See [Spec errata](@/docs/reference/errata.md).
 
 ## Nothing is dropped in silence
 
-The round-trip suite proves a 2.2.1 object survives a visit to 2.3.0. It cannot prove the *other*
-direction is honest: going back always loses something, so a test that only compares values would
-pass a conversion that dropped a field without saying so — which is the one thing this crate
-claims a hub built on it will not do.
-
-So `tests/version_bridging.rs` walks the JSON: every leaf pointer present in a 2.3.0 example and
+A round-trip cannot prove a downgrade is honest: going back always loses something, so comparing
+values would pass a conversion that dropped a field without saying so. `tests/version_bridging.rs` walks the JSON: every leaf pointer present in a 2.3.0 example and
 absent from its 2.2.1 downgrade has to be **named** by the `Lossy` report, exactly or by a prefix.
 The only exceptions are an explicit table of *renames* — `before_taxes` → `excl_vat`, the tax
 lines, and `tax_included` — which is itself the whole semantic difference between the two versions'
@@ -136,13 +125,15 @@ for the ones somebody wrote an example of:
 * a `Price` crossing to 2.3.0 and back is unchanged, and every reported loss names a field and a
   reason
 * every violation carries a well-formed RFC 6901 pointer
+* every spelling of an eMAID — separators, case, with or without its check character — parses to
+  one value with one hash, and only the computed check character is accepted
 
-and eight that assert **panic-freedom** for every parser a peer controls the input of — the
+and nine that assert **panic-freedom** for every parser a peer controls the input of — the
 `Authorization` and `Link` headers, the pagination headers, the envelope from arbitrary bytes,
 `DateTime`/`Number`/`PartyRef`/`Url` from arbitrary text, RFC 7396 merge over values that are not
-objects, and the version bridge over a document that is not the object its endpoint claims. This
-crate forbids `unsafe`, so a hostile peer's leverage is not memory corruption: it is a panic, and
-one inside a hub's forwarder kills a task holding somebody else's message.
+objects, the version bridge and its endpoint classifier, and the eMAID and EVSE ID parsers. This
+crate forbids `unsafe`, so a hostile peer's leverage is a panic, and one inside a hub's forwarder
+kills a task holding somebody else's message.
 
 Plus three the pricing engine's output has to satisfy for **any** tariff and **any** session —
 under all three readings of `tax_included`, since each one means something different by
@@ -152,8 +143,8 @@ under all three readings of `tax_included`, since each one means something diffe
 * the inclusive total is never below the exclusive one, and neither is ever negative
 * the whole breakdown round-trips through JSON
 
-The first is the one that catches arithmetic no assertion on a total can see — tax lines
-accumulated at a different precision from the totals they have to reconcile with.
+The first catches what no assertion on a total can: tax lines accumulated at a different
+precision from the totals they reconcile with.
 
 ## Lints against the specification's own tariffs
 
@@ -164,22 +155,18 @@ that its own chapter's rule makes inert. See [Spec errata](@/docs/reference/erra
 
 ## Snapshots of what a person reads
 
-Round-trip and equality tests prove that a value survives. They say nothing about whether what
-comes out is *legible* — and a `Link` header, an error envelope and a priced session are all read
-by people: a partner's integration engineer, an on-call responder, a driver disputing an invoice.
-Their shape is part of the contract even where the specification does not pin it down.
+Round-trip tests prove a value survives, not that it is *legible* — and a `Link` header, an error
+envelope and a priced session are all read by people.
 
 `tests/snapshots.rs` covers the pagination headers of a middle page and a last page, the crate's
 **whole error vocabulary** rendered as the JSON a peer is shown, and two priced sessions: the
 specification's own `step_size` worked example in full, and the same session under the OCPI 3.0
-policy that has no `step_size`. The second pair is the clearest statement of what block billing
-costs a driver.
+policy that has no `step_size`.
 
 When one changes, the diff is the review — `cargo insta review`.
 
-Rendering a `CostBreakdown` in full is also what shows a quantity like
-`"measured": 0.13333333333333333` — more significant digits than a JSON number holds, which this
-crate's own `Number::json_round_trips` reports as imprecise. A total alone never shows it.
+Rendering a `CostBreakdown` in full is also what shows a quantity with more significant digits
+than a JSON number holds; a total alone never shows it.
 
 ## The client against peers that behave badly
 
@@ -212,9 +199,8 @@ unreachable one, and the `4001`/`4002`/`4003` mapping.
 
 ## Two versions on one wire
 
-A library that models several OCPI versions and tests each of them against *itself* has tested
-nothing about the crossing. `tests/versions_on_the_wire.rs` asserts on the JSON that actually left
-the socket:
+`tests/versions_on_the_wire.rs` asserts on the JSON that actually left the socket, because a test
+using the crate's own types on both sides tests nothing about the crossing:
 
 * a `Tariff` from a router published as 2.2.1 must **not** carry `tax_included`, and the same
   handler on a 2.3.0 router must;
@@ -255,19 +241,19 @@ The property tests assert panic-freedom for every parser a peer controls the inp
 **generated values**. `fuzz/` makes the same claim over **generated bytes**, which is what finds
 the input no generator would think to build.
 
-Six libFuzzer targets — `wire`, `envelope`, `patch`, `bridge`, `pricing`, `headers` — cover the
-decoders, the merge-patch path, the version bridge and the pricing engine. `pricing` is the
-interesting one: it decodes a CDR and a Tariff out of one input, prices one against the other, and
-**asserts the breakdown's own invariant** — that the tax lines account for exactly the difference
-between the two totals — on every input that gets that far.
+Seven libFuzzer targets — `wire`, `envelope`, `patch`, `bridge`, `pricing`, `headers`, `ids` —
+cover the decoders, the merge-patch path, the version bridge, the pricing engine, the transport
+headers and the eMAID and EVSE ID parsers. `pricing` decodes a CDR and a Tariff out of one input,
+prices one against the other, and **asserts the breakdown's own invariant** — the tax lines account
+for exactly the difference between the two totals — on every input that gets that far.
 
 ```console
 $ cargo run -p xtask -- fuzz-corpus     # seed from the 279 examples
 $ cd fuzz && cargo +nightly fuzz run pricing -- -max_total_time=300
 ```
 
-Seeding matters: a fuzzer starting from nothing spends its first hours discovering that OCPI
-documents are JSON. A nightly workflow runs every target for five minutes and keeps whatever
+Seeding spares the fuzzer rediscovering that OCPI documents are JSON. A nightly workflow runs every
+target for five minutes, carries the corpus over from the previous night, and keeps whatever
 crashes.
 
 ## Mutation testing

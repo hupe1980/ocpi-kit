@@ -1,7 +1,7 @@
 +++
 title = "Security"
 weight = 40
-description = "Token handling, the SSRF guard on peer-supplied URLs — every hop, every connection — ownership checks, and limits."
+description = "Security in ocpi-kit: OCPI credentials token handling, the SSRF guard on peer-supplied URLs, path encoding, ownership checks and limits."
 +++
 
 OCPI's security model is bearer tokens over TLS, and the specification says relatively little

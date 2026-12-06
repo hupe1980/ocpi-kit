@@ -146,7 +146,13 @@ pre code { background: none; border: 0; padding: 0; font-size: inherit; }
   color: var(--fg-muted); text-align: center;
 }
 
-.pillars, .features, .numbers { padding: 4rem 0; }
+.pillars, .features, .numbers, .faq { padding: 4rem 0; }
+.faq-list { max-width: 62ch; margin: 2rem auto 0; padding: 0 1.25rem; display: grid; gap: 0.75rem; }
+.faq details {
+  border: 1px solid var(--border); border-radius: var(--radius); padding: 0.75rem 1rem;
+  summary { cursor: pointer; font-weight: 600; }
+  p { margin: 0.75rem 0 0; color: var(--fg-muted); }
+}
 .pillars { background: var(--bg-soft); border-bottom: 1px solid var(--border); }
 
 .grid-2, .grid-3, .grid-4 {

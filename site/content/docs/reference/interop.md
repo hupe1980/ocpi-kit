@@ -1,10 +1,10 @@
 +++
 title = "Interop notes and quirks"
 weight = 20
-description = "What real OCPI peers actually do, and the per-peer flags that let you accept it."
+description = "What real OCPI peers do that the specification does not say, and the ocpi-kit Quirks flags that accept it per peer."
 +++
 
-The specification describes what peers should do. This page is about what they actually do.
+What real OCPI peers actually do, as opposed to what the specification says they should.
 
 `Quirks` turns that knowledge into documented, testable flags instead of tribal knowledge and
 `if peer_name == "…"` branches. Set them per peer on the client, or per registered platform on the
@@ -21,11 +21,8 @@ server.
 
 Six flags, and **every one of them changes behaviour**. That is enforced rather than hoped:
 `cargo run -p xtask -- dead-config` fails the build if a public field of `Quirks` — or of
-`ClientConfig`, `ServerConfig`, `PricingPolicy` or `UrlPolicy` — is only ever assigned and never
-read.
-
-A setting that does nothing is worse than a missing feature: you read the description, set the flag,
-believe the problem is handled, and ship.
+`ClientConfig`, `RetryPolicy`, `ServerConfig`, `PricingPolicy` or `UrlPolicy` — is only ever
+assigned and never read.
 
 ## Things that are not quirks, because they are unconditional
 
