@@ -1,12 +1,12 @@
 +++
 title = "OCPI in brief"
 weight = 5
-description = "The roles, modules and interfaces of the Open Charge Point Interface, and the vocabulary the rest of this guide assumes."
+description = "OCPI in brief: the roles, modules, Sender and Receiver interfaces, registration and envelope of the Open Charge Point Interface."
 +++
 
-If you already know what a Sender interface is, skip to
-[Install and features](@/docs/getting-started/install.md). Everything below is the vocabulary the
-rest of the guide assumes.
+The OCPI vocabulary the rest of this guide assumes: roles, modules, Sender and Receiver,
+registration and the envelope. If you already know what a Sender interface is, skip to
+[Install and features](@/docs/getting-started/install.md).
 
 ## The problem OCPI solves
 
@@ -109,9 +109,8 @@ get an HTTP error status at all. See [Transport](@/docs/layers/transport.md).
 
 ## Versions in the wild
 
-**2.2.1** is what most production traffic speaks today. **2.3.0** is current, adding Payments (on
-its own release branch),
-richer parking and tax modelling. **2.1.1** is legacy but still deployed, and differs enough to
+**2.2.1** is what most production traffic speaks. **2.3.0** is current, adding Payments (on its
+own release branch), richer parking and tax modelling. **2.1.1** is legacy but still deployed, and differs enough to
 need its own model. 3.0 is an unreleased draft.
 
 `ocpi-kit` implements all three, and converts between them with a report of what a translation

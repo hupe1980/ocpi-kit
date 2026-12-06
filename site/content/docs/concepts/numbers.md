@@ -1,7 +1,7 @@
 +++
 title = "Numbers and money"
 weight = 20
-description = "Every OCPI number is an exact decimal, never a float — and what that costs at the JSON boundary."
+description = "Why every OCPI number in ocpi-kit is an exact Rust decimal, never a float, and how the exact-json feature handles the JSON boundary."
 +++
 
 Every OCPI `number` in this crate is `types::Number`, a wrapper around `rust_decimal::Decimal`.
@@ -29,10 +29,10 @@ pricing engine. The single documented exception is the JSON boundary itself.
 The specification requires these values to be JSON *numbers*, not strings. How exact the boundary
 is depends on one build-wide switch: `serde_json`'s `arbitrary_precision` feature.
 
-### Exact mode — one line in your manifest
+### Exact mode — one feature
 
-```toml
-ocpi-kit = { version = "0.7", features = ["exact-json"] }
+```sh
+cargo add ocpi-kit --features exact-json
 ```
 
 Every number is read from its literal and written as one, with no binary float in either

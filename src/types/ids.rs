@@ -146,233 +146,434 @@ impl fmt::Display for InvalidPartyRef {
 }
 impl std::error::Error for InvalidPartyRef {}
 
-/// The parts of an EVSE ID that follows the eMI3/IDACS format.
+/// Why a string is not an eMI3/IDACS identifier.
 ///
-/// > *Compliant with the following specification for EVSE ID: "E-mobility ID-codes: the purpose
-/// > of IDs, ID usage and ID format".*
+/// Returned by [`ContractIdParts::parse`] and [`EvseIdParts::parse`]. Treat any of these as "not
+/// comparable": OCPI only *recommends* the format, so an id in another scheme is legal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InvalidIdFormat {
+    /// The id has the wrong number of characters for the format.
+    Length {
+        /// The number of characters found.
+        found: usize,
+    },
+    /// A character outside `A–Z`, `a–z`, `0–9` and the separators.
+    Character {
+        /// Its zero-based position, in characters.
+        position: usize,
+    },
+    /// The country code is not two letters.
+    Country,
+    /// A separator outside a section boundary, missing at one, or two different separators.
+    Separators,
+    /// An EVSE ID without the `E` type marker after the operator.
+    TypeMarker,
+    /// The check character does not match the one computed from the id.
+    CheckCharacter {
+        /// The check character the id should end in.
+        expected: char,
+        /// The check character it ends in.
+        found: char,
+    },
+}
+
+impl fmt::Display for InvalidIdFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Length { found } => write!(f, "wrong length: {found} characters"),
+            Self::Character { position } => write!(f, "character at position {position} is not A–Z or 0–9"),
+            Self::Country => f.write_str("country code is not two letters"),
+            Self::Separators => f.write_str("separators must be at every section boundary or nowhere"),
+            Self::TypeMarker => f.write_str("missing the `E` type marker after the operator"),
+            Self::CheckCharacter { expected, found } => {
+                write!(f, "check character is {found:?}, expected {expected:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for InvalidIdFormat {}
+
+/// The parts of an eMI3/IDACS **EVSE ID**: `<country><operator>E<outlet>`.
 ///
-/// The format is `<country code><spot operator><'E'><power outlet id>`, with `*` optionally
-/// separating the parts: `NL*TNM*E1234` and `NLTNME1234` are the same EVSE.
-///
-/// The `evse_id` field is only *recommended* to follow this format, so parsing is a query, never
-/// a requirement: [`EvseIdParts::parse`] returns `None` for an ID in any other shape and the
-/// crate carries on.
+/// OCPI recommends this format for `evse_id`; it does not require it, so parsing is a query.
+/// The grammar is ISO 15118-2's, `[A-Z]{2}\*?[A-Z0-9]{3}\*?E[A-Z0-9*]{1,30}`: a `*` may follow the
+/// country and the operator, and may split the outlet id, where it carries no meaning. Anywhere
+/// else it is refused. Equality ignores case and separators, so `NL*TNM*E1234` and `NLTNME1234`
+/// are the same EVSE.
 ///
 /// ```
-/// use ocpi_kit::types::EvseIdParts;
+/// use ocpi_kit::types::{EvseIdParts, InvalidIdFormat};
 ///
-/// let parts = EvseIdParts::parse("NL*TNM*E1234").unwrap();
-/// assert_eq!(parts.country_code, "NL");
-/// assert_eq!(parts.spot_operator, "TNM");
-/// assert_eq!(parts.power_outlet_id, "1234");
-/// assert_eq!(EvseIdParts::parse("NLTNME1234").unwrap(), parts);
-/// assert!(EvseIdParts::parse("some-internal-id").is_none());
+/// let evse: EvseIdParts = "NL*TNM*E1234".parse()?;
+/// assert_eq!(evse.party().to_string(), "NL/TNM");
+/// assert_eq!(evse, "nltnme1234".parse()?);
+/// assert_eq!(evse.to_string(), "NLTNME1234");
+///
+/// assert_eq!(EvseIdParts::parse("N*LTNM*E1"), Err(InvalidIdFormat::Separators));
+/// # Ok::<(), InvalidIdFormat>(())
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Spec: 2.3.0 §mod_locations_evse_object — `evse_id`
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EvseIdParts {
-    /// The two-letter country code of the spot operator.
-    pub country_code: String,
-    /// The three-character spot operator ID.
-    pub spot_operator: String,
-    /// The power outlet ID: the part after the `E` type marker.
-    pub power_outlet_id: String,
+    country_code: String,
+    spot_operator: String,
+    power_outlet_id: String,
 }
 
 impl EvseIdParts {
-    /// Parses an eMI3/IDACS EVSE ID, or returns `None` if `id` is in another shape.
-    #[must_use]
-    pub fn parse(id: &str) -> Option<Self> {
-        let stripped: String = id.chars().filter(|c| *c != '*').collect();
-        // <2 country><3 operator><'E'><1+ outlet>
-        if stripped.len() < 7 {
-            return None;
-        }
-        let bytes = stripped.as_bytes();
-        if !bytes[..5].iter().all(u8::is_ascii_alphanumeric) {
-            return None;
-        }
-        if !bytes[..2].iter().all(u8::is_ascii_alphabetic) {
-            return None;
-        }
-        if !bytes[5].eq_ignore_ascii_case(&b'E') {
-            return None;
-        }
-        let outlet = &stripped[6..];
-        if outlet.is_empty() || !outlet.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'*' || b == b'-') {
-            return None;
-        }
-        Some(Self {
-            country_code: stripped[..2].to_owned(),
-            spot_operator: stripped[2..5].to_owned(),
-            power_outlet_id: outlet.to_owned(),
-        })
-    }
-
-    /// The party that operates this EVSE, according to the ID.
-    ///
-    /// The spec warns that this need not be the OCPI `party_id` that pushed the object:
-    /// *"A party implementing OCPI MAY push EVSE IDs with an eMI3/IDACS spot operator different
-    /// from the OCPI party_id."*
+    /// Parses an eMI3/IDACS EVSE ID.
     ///
     /// # Errors
     ///
-    /// Returns [`InvalidString`] if the parts are not valid `CiString`s, which cannot happen for
-    /// a value that came out of [`EvseIdParts::parse`].
-    pub fn party(&self) -> Result<PartyRef, InvalidString> {
-        PartyRef::new(self.country_code.clone(), self.spot_operator.clone())
+    /// [`InvalidIdFormat`] naming the first rule `id` breaks.
+    pub fn parse(id: &str) -> Result<Self, InvalidIdFormat> {
+        // [A-Za-z]{2} \*? [A-Za-z0-9]{3} \*? E [A-Za-z0-9*]{1,30}
+        let b = ascii(id)?;
+        let mut i = 0;
+        let mut take = |n: usize| -> Result<(usize, &[u8]), InvalidIdFormat> {
+            let start = i;
+            let part = b.get(i..i + n).ok_or(InvalidIdFormat::Length { found: b.len() })?;
+            i += n;
+            if b.get(i) == Some(&b'*') {
+                i += 1;
+            }
+            Ok((start, part))
+        };
+        let (_, country) = take(2)?;
+        section(country, 0)?;
+        if !country.iter().all(u8::is_ascii_alphabetic) {
+            return Err(InvalidIdFormat::Country);
+        }
+        let (at, operator) = take(3)?;
+        section(operator, at)?;
+        match b.get(i) {
+            None => return Err(InvalidIdFormat::Length { found: b.len() }),
+            Some(b'*') => return Err(InvalidIdFormat::Separators),
+            Some(b'E' | b'e') => i += 1,
+            Some(_) => return Err(InvalidIdFormat::TypeMarker),
+        }
+        let outlet = &b[i..];
+        if let Some(p) = outlet.iter().position(|c| !c.is_ascii_alphanumeric() && *c != b'*') {
+            return Err(InvalidIdFormat::Character { position: i + p });
+        }
+        if outlet.is_empty() || outlet.len() > 30 {
+            return Err(InvalidIdFormat::Length { found: b.len() });
+        }
+        if outlet.iter().all(|c| *c == b'*') {
+            return Err(InvalidIdFormat::Separators);
+        }
+        Ok(Self {
+            country_code: upper(country),
+            spot_operator: upper(operator),
+            power_outlet_id: outlet
+                .iter()
+                .filter(|c| **c != b'*')
+                .map(|c| char::from(c.to_ascii_uppercase()))
+                .collect(),
+        })
     }
 
-    /// Renders the ID in the separated form, `NL*TNM*E1234`.
+    /// The two-letter country code, upper case.
+    #[must_use]
+    pub fn country_code(&self) -> &str {
+        &self.country_code
+    }
+
+    /// The three-character spot operator ID, upper case.
+    #[must_use]
+    pub fn spot_operator(&self) -> &str {
+        &self.spot_operator
+    }
+
+    /// The power outlet ID after the `E` marker, upper case, without separators.
+    #[must_use]
+    pub fn power_outlet_id(&self) -> &str {
+        &self.power_outlet_id
+    }
+
+    /// The operator the ID names.
+    ///
+    /// Not necessarily the OCPI party that pushed the object: *"A party implementing OCPI MAY push
+    /// EVSE IDs with an eMI3/IDACS spot operator different from the OCPI party_id."*
+    #[must_use]
+    pub fn party(&self) -> PartyRef {
+        PartyRef {
+            country_code: CiString::new_lenient(self.country_code.clone()),
+            party_id: CiString::new_lenient(self.spot_operator.clone()),
+        }
+    }
+
+    /// The compact form, `NLTNME1234` — also what `Display` writes.
+    #[must_use]
+    pub fn to_compact(&self) -> String {
+        format!("{}{}E{}", self.country_code, self.spot_operator, self.power_outlet_id)
+    }
+
+    /// The separated form, `NL*TNM*E1234`.
     #[must_use]
     pub fn to_separated(&self) -> String {
         format!("{}*{}*E{}", self.country_code, self.spot_operator, self.power_outlet_id)
     }
 }
 
-/// The parts of an eMI3/IDACS **Contract ID** (eMAID), when it follows the recommended format.
+impl FromStr for EvseIdParts {
+    type Err = InvalidIdFormat;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl fmt::Display for EvseIdParts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_compact())
+    }
+}
+
+/// The parts of an eMI3/IDACS **Contract ID** (eMAID): `<country><provider><instance>[<check>]`.
 ///
-/// > *Recommended to follow the specification for eMA ID from "E-mobility ID-codes: the purpose
-/// > of IDs, ID usage and ID format".*
+/// Two letters, three alphanumerics, nine alphanumerics and an optional check character
+/// (ISO 15118-1, eMI3). OCPI recommends this format for `contract_id`; it does not require it,
+/// so parsing is a query and an id in another scheme is an error to treat as "not comparable".
 ///
-/// The format is `<country><provider><instance>[<check>]`: two letters, three alphanumerics, nine
-/// alphanumerics, and an optional check character. A hyphen may separate all three positions —
+/// **The parsed value is the whitelist key.** Equality and hashing ignore case, separators and
+/// whether the check character was written: `DE8AACA2B3C4D5`, `de-8aa-ca2b3c4d5-l` and
+/// `DE*8AA*CA2B3C4D5*L` are one contract. A check character that is written is verified, so a
+/// transcription error does not match. It guards against typos only; it proves nothing about who
+/// sent the id.
+///
+/// Separators are `-` (or `*`, which some platforms carry over from EVSE IDs), one kind per id —
 /// *"if the hyphenated representation is chosen, the separators must be set at all three
-/// places"* — and is for human reading only; the IDACS white paper advises against sending it
-/// between systems.
-///
-/// **This is what makes a whitelist match.** `contract_id` is a [`CiString`], so case already does
-/// not matter, but `DE-8AA-CA2B3C4D5-N` and `DE8AACA2B3C4D5N` are the same contract written two
-/// ways, and comparing the strings says they are not. [`normalise`](Self::normalise) folds both to
-/// one key.
-///
-/// Like [`EvseIdParts`], parsing is a query rather than a requirement: the format is *recommended*
-/// by OCPI, not mandated, so an id in any other shape returns `None` and the crate carries on.
-///
-/// # What this cannot tell you
-///
-/// The format has no marker to match on — it is *"two letters, then twelve or thirteen
-/// alphanumerics"* — so any id of that shape parses, including one that is not an eMAID at all.
-/// `some-internal-id` is fourteen characters once the hyphens go, and comes back as a contract in
-/// `SO` issued by provider `MEI`.
-///
-/// That costs a whitelist nothing, because [`normalise`](Self::normalise) is a *function*: the
-/// same id always folds to the same key, whether or not it was really an eMAID. It does mean
-/// [`party`](Self::party) is only meaningful for an id you already know follows the format. The
-/// instance conventionally begins with `C` — *"strongly recommended to use the type-ID C as first
-/// character"* — which is a useful signal, but a recommendation is not something this crate will
-/// reject a conformant id over.
+/// places"*.
 ///
 /// ```
-/// use ocpi_kit::types::ContractIdParts;
+/// use std::collections::HashSet;
+/// use ocpi_kit::types::{ContractIdParts, InvalidIdFormat};
 ///
-/// let parts = ContractIdParts::parse("DE-8AA-CA2B3C4D5-N").unwrap();
-/// assert_eq!(parts.country_code, "DE");
-/// assert_eq!(parts.provider_id, "8AA");
-/// assert_eq!(parts.instance, "CA2B3C4D5");
-/// assert_eq!(parts.check_digit, Some('N'));
+/// let id: ContractIdParts = "DE-8AA-CA2B3C4D5-L".parse()?;
+/// assert_eq!(id.party().to_string(), "DE/8AA");
+/// assert_eq!(id.to_string(), "DE8AACA2B3C4D5L");
 ///
-/// // The same contract, written three ways, folds to one key.
-/// let key = ContractIdParts::normalise("DE-8AA-CA2B3C4D5-N").unwrap();
-/// assert_eq!(key, "DE8AACA2B3C4D5N");
-/// assert_eq!(ContractIdParts::normalise("de8aaca2b3c4d5n").unwrap(), key);
-/// assert_eq!(ContractIdParts::normalise("DE*8AA*CA2B3C4D5*N").unwrap(), key);
+/// let whitelist: HashSet<_> = [id].into();
+/// assert!(whitelist.contains(&"de8aaca2b3c4d5".parse()?)); // no check character, lower case
 ///
-/// // Anything not of that shape is `None`, and so is anything too short or too long.
-/// assert!(ContractIdParts::parse("DE8AA").is_none());
-/// assert!(ContractIdParts::parse("12-8AA-CA2B3C4D5-N").is_none()); // country is not letters
+/// assert_eq!(
+///     ContractIdParts::parse("DE-8AA-CA2B3C4D5-X"),
+///     Err(InvalidIdFormat::CheckCharacter { expected: 'L', found: 'X' }),
+/// );
+/// assert_eq!(ContractIdParts::parse("some-internal-id"), Err(InvalidIdFormat::Separators));
+/// # Ok::<(), InvalidIdFormat>(())
 /// ```
 ///
-/// Spec: 2.3.0 §mod_cdrs_cdr_token_class, §mod_tokens_token_object
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Spec: 2.3.0 §mod_tokens_token_object — `contract_id`
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ContractIdParts {
-    /// The two-letter ISO 3166-1 alpha-2 country code of the provider.
-    pub country_code: String,
-    /// The three-character provider ID, assigned by the eMI3 group.
-    pub provider_id: String,
-    /// The nine-character instance, whose first character is conventionally `C`.
-    pub instance: String,
-    /// The check character, which the format marks optional.
-    pub check_digit: Option<char>,
+    /// Upper case, no separators, no check character: always 14 ASCII alphanumerics.
+    body: String,
 }
 
 impl ContractIdParts {
-    /// Parses an eMI3/IDACS contract ID, or returns `None` if `id` is in another shape.
-    ///
-    /// Both separators seen in the field are accepted — `-`, which the contract-ID format
-    /// specifies, and `*`, which the EVSE-ID format uses and which some platforms carry over.
-    #[must_use]
-    pub fn parse(id: &str) -> Option<Self> {
-        let stripped: String = id.chars().filter(|c| *c != '-' && *c != '*').collect();
-        // <2 country><3 provider><9 instance>[<1 check>]
-        if !(stripped.len() == 14 || stripped.len() == 15) {
-            return None;
-        }
-        if !stripped.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return None;
-        }
-        if !stripped.as_bytes()[..2].iter().all(u8::is_ascii_alphabetic) {
-            return None;
-        }
-        Some(Self {
-            country_code: stripped[..2].to_owned(),
-            provider_id: stripped[2..5].to_owned(),
-            instance: stripped[5..14].to_owned(),
-            check_digit: stripped[14..].chars().next(),
-        })
-    }
-
-    /// The one key two spellings of the same contract share: upper case, no separators.
-    ///
-    /// This is the form to key a whitelist on. Returns `None` for an id that does not follow the
-    /// format, which a caller should treat as "not comparable" rather than as "no match" — an
-    /// eMSP is free to use its own scheme.
-    #[must_use]
-    pub fn normalise(id: &str) -> Option<String> {
-        Self::parse(id).map(|p| p.to_compact())
-    }
-
-    /// The provider that issued this contract, according to the ID.
-    ///
-    /// As with [`EvseIdParts::party`], this need not be the OCPI `party_id` that pushed the
-    /// object: *"The `party_id` and `country_code` given here have no direct link with the
-    /// eMI3/IDACS format EVSE IDs and Contract IDs."*
+    /// Parses an eMI3/IDACS contract ID.
     ///
     /// # Errors
     ///
-    /// Returns [`InvalidString`] if the parts are not valid `CiString`s, which cannot happen for
-    /// a value that came out of [`ContractIdParts::parse`].
-    pub fn party(&self) -> Result<PartyRef, InvalidString> {
-        PartyRef::new(self.country_code.clone(), self.provider_id.clone())
+    /// [`InvalidIdFormat`] naming the first rule `id` breaks.
+    pub fn parse(id: &str) -> Result<Self, InvalidIdFormat> {
+        let b = ascii(id)?;
+        let mut compact = [0u8; 15];
+        let n = if let Some(&sep) = b.iter().find(|c| is_separator(**c)) {
+            // CC s PPP s IIIIIIIII [s C]
+            let boundaries: &[usize] = match b.len() {
+                16 => &[2, 6],
+                18 => &[2, 6, 16],
+                _ => return Err(InvalidIdFormat::Separators),
+            };
+            let mut n = 0;
+            for (i, &c) in b.iter().enumerate() {
+                if boundaries.contains(&i) {
+                    if c != sep {
+                        return Err(InvalidIdFormat::Separators);
+                    }
+                } else if is_separator(c) {
+                    return Err(InvalidIdFormat::Separators);
+                } else {
+                    compact[n] = c;
+                    n += 1;
+                }
+            }
+            n
+        } else {
+            if !(b.len() == 14 || b.len() == 15) {
+                return Err(InvalidIdFormat::Length { found: b.len() });
+            }
+            compact[..b.len()].copy_from_slice(b);
+            b.len()
+        };
+        if let Some(i) = compact[..n].iter().position(|c| !c.is_ascii_alphanumeric()) {
+            // Report the position in the input, not in the compact form.
+            let position =
+                b.iter().enumerate().filter(|(_, c)| !is_separator(**c)).nth(i).map_or(i, |(p, _)| p);
+            return Err(InvalidIdFormat::Character { position });
+        }
+        compact.make_ascii_uppercase();
+        if !compact[..2].iter().all(u8::is_ascii_alphabetic) {
+            return Err(InvalidIdFormat::Country);
+        }
+        let mut body = [0u8; 14];
+        body.copy_from_slice(&compact[..14]);
+        let expected = check_character(&body);
+        if n == 15 && char::from(compact[14]) != expected {
+            return Err(InvalidIdFormat::CheckCharacter { expected, found: char::from(b[b.len() - 1]) });
+        }
+        Ok(Self { body: body.iter().map(|c| char::from(*c)).collect() })
     }
 
-    /// The ID with no separators and in upper case: `DE8AACA2B3C4D5N`.
+    /// The canonical key of `id`: [`parse`](Self::parse), then [`to_compact`](Self::to_compact).
     ///
-    /// > *Companies are strongly advised NOT to use the optional separators between IT systems as
-    /// > they are meant for visibility only.*
+    /// # Errors
+    ///
+    /// As [`parse`](Self::parse).
+    pub fn normalise(id: &str) -> Result<String, InvalidIdFormat> {
+        Self::parse(id).map(|p| p.to_compact())
+    }
+
+    /// The two-letter country code, upper case.
+    #[must_use]
+    pub fn country_code(&self) -> &str {
+        &self.body[..2]
+    }
+
+    /// The three-character provider ID, upper case.
+    #[must_use]
+    pub fn provider_id(&self) -> &str {
+        &self.body[2..5]
+    }
+
+    /// The nine-character instance, upper case; by eMI3 convention it begins with `C`.
+    #[must_use]
+    pub fn instance(&self) -> &str {
+        &self.body[5..]
+    }
+
+    /// The ISO 15118-1 / eMI3 check character, computed — whether or not the id carried it.
+    #[must_use]
+    pub fn check_character(&self) -> char {
+        let mut body = [0u8; 14];
+        body.copy_from_slice(self.body.as_bytes());
+        check_character(&body)
+    }
+
+    /// The provider that issued the contract, according to the ID.
+    ///
+    /// Not necessarily the OCPI party that sent it: *"The `party_id` and `country_code` given here
+    /// have no direct link with the eMI3/IDACS format EVSE IDs and Contract IDs."*
+    #[must_use]
+    pub fn party(&self) -> PartyRef {
+        PartyRef {
+            country_code: CiString::new_lenient(self.country_code()),
+            party_id: CiString::new_lenient(self.provider_id()),
+        }
+    }
+
+    /// The compact form with its check character, `DE8AACA2B3C4D5L` — also what `Display`
+    /// writes, and the form to send between systems.
     #[must_use]
     pub fn to_compact(&self) -> String {
-        let mut out = String::with_capacity(15);
-        out.push_str(&self.country_code);
-        out.push_str(&self.provider_id);
-        out.push_str(&self.instance);
-        if let Some(check) = self.check_digit {
-            out.push(check);
-        }
-        out.make_ascii_uppercase();
-        out
+        format!("{}{}", self.body, self.check_character())
     }
 
-    /// The ID in the hyphenated form a human reads: `DE-8AA-CA2B3C4D5-N`.
+    /// The hyphenated form a human reads, `DE-8AA-CA2B3C4D5-L`.
     #[must_use]
     pub fn to_separated(&self) -> String {
-        let compact = self.to_compact();
-        let mut out = format!("{}-{}-{}", &compact[..2], &compact[2..5], &compact[5..14]);
-        if let Some(check) = compact[14..].chars().next() {
-            out.push('-');
-            out.push(check);
-        }
-        out
+        format!(
+            "{}-{}-{}-{}",
+            self.country_code(),
+            self.provider_id(),
+            self.instance(),
+            self.check_character()
+        )
     }
+}
+
+impl FromStr for ContractIdParts {
+    type Err = InvalidIdFormat;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl fmt::Display for ContractIdParts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_compact())
+    }
+}
+
+fn is_separator(c: u8) -> bool {
+    c == b'-' || c == b'*'
+}
+
+/// The id's bytes, or the position of its first non-ASCII character.
+fn ascii(id: &str) -> Result<&[u8], InvalidIdFormat> {
+    match id.chars().position(|c| !c.is_ascii()) {
+        Some(position) => Err(InvalidIdFormat::Character { position }),
+        None => Ok(id.as_bytes()),
+    }
+}
+
+/// An EVSE section: alphanumerics only; a `*` in it is a misplaced separator.
+fn section(bytes: &[u8], offset: usize) -> Result<(), InvalidIdFormat> {
+    match bytes.iter().position(|c| !c.is_ascii_alphanumeric()) {
+        Some(i) if bytes[i] == b'*' => Err(InvalidIdFormat::Separators),
+        Some(i) => Err(InvalidIdFormat::Character { position: offset + i }),
+        None => Ok(()),
+    }
+}
+
+fn upper(bytes: &[u8]) -> String {
+    bytes.iter().map(|c| char::from(c.to_ascii_uppercase())).collect()
+}
+
+/// The ISO 15118-1 / eMI3 check character of a 14-character upper-case body.
+///
+/// Each of `0–9A–Z` encodes a 2×2 matrix: one row over GF(2), one over GF(3). Position `i` is
+/// multiplied by `P1^(i+1)` and `P2^(i+1)`; the GF(3) sum by `-P2^-15`; the result decodes back
+/// to a character through the same table.
+fn check_character(body: &[u8; 14]) -> char {
+    const ALPHABET: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    // Code `x` encodes (x & 1, x >> 1 & 1) over GF(2) and (x >> 2 & 3, x >> 4) over GF(3).
+    const CODE: [u8; 36] = [
+        0, 16, 32, 4, 20, 36, 8, 24, 40, 2, 18, 34, 6, 22, 38, 10, 26, 42, 1, 17, 33, 5, 21, 37, 9, 25, 41,
+        3, 19, 35, 7, 23, 39, 11, 27, 43,
+    ];
+    const P1: [[u32; 2]; 2] = [[0, 1], [1, 1]];
+    const P2: [[u32; 2]; 2] = [[0, 1], [1, 2]];
+    const NEG_P2_INV_15: [[u32; 2]; 2] = [[0, 2], [2, 1]];
+
+    fn times(v: [u32; 2], m: [[u32; 2]; 2], modulus: u32) -> [u32; 2] {
+        [(v[0] * m[0][0] + v[1] * m[1][0]) % modulus, (v[0] * m[0][1] + v[1] * m[1][1]) % modulus]
+    }
+    fn power(m: [[u32; 2]; 2], p: [[u32; 2]; 2], modulus: u32) -> [[u32; 2]; 2] {
+        [times(m[0], p, modulus), times(m[1], p, modulus)]
+    }
+
+    let (mut p1, mut p2) = (P1, P2);
+    let (mut t1, mut t2) = ([0u32; 2], [0u32; 2]);
+    for &c in body {
+        let index = ALPHABET.iter().position(|a| *a == c).unwrap_or(0);
+        let x = u32::from(CODE[index]);
+        let q = times([x & 1, (x >> 1) & 1], p1, 2);
+        let r = times([(x >> 2) & 3, x >> 4], p2, 3);
+        t1 = [(t1[0] + q[0]) % 2, (t1[1] + q[1]) % 2];
+        t2 = [(t2[0] + r[0]) % 3, (t2[1] + r[1]) % 3];
+        p1 = power(p1, P1, 2);
+        p2 = power(p2, P2, 3);
+    }
+    let t2 = times(t2, NEG_P2_INV_15, 3);
+    let code = t1[0] | t1[1] << 1 | t2[0] << 2 | t2[1] << 4;
+    // All 36 combinations of two GF(2) and two GF(3) digits are in the table.
+    CODE.iter().position(|x| u32::from(*x) == code).map_or('0', |i| char::from(ALPHABET[i]))
 }
 
 #[cfg(test)]
@@ -409,13 +610,139 @@ mod tests {
     }
 
     #[test]
-    fn evse_id_parsing_accepts_both_forms_and_declines_others() {
+    fn evse_ids_compare_case_insensitively_and_refuse_stray_separators() {
         let sep = EvseIdParts::parse("NL*TNM*E1234").unwrap();
         assert_eq!(sep.to_separated(), "NL*TNM*E1234");
+        assert_eq!(sep.to_string(), "NLTNME1234");
         assert_eq!(EvseIdParts::parse("NLTNME1234").unwrap(), sep);
-        assert_eq!(sep.party().unwrap(), PartyRef::new("NL", "TNM").unwrap());
-        for other in ["", "short", "12*TNM*E1", "NL*TNM*X1234"] {
-            assert!(EvseIdParts::parse(other).is_none(), "{other} should not parse");
+        assert_eq!(EvseIdParts::parse("nl*tnm*e1234").unwrap(), sep);
+        assert_eq!(EvseIdParts::parse("NL*TNM*E12*34").unwrap(), sep);
+        assert_eq!(sep.party(), PartyRef::new("NL", "TNM").unwrap());
+        // Each boundary separator is optional on its own (ISO 15118-2); the outlet may hold more.
+        for id in ["NL*TNME1234", "NLTNM*E1234", "NLTNME*12*34*"] {
+            assert_eq!(EvseIdParts::parse(id).unwrap(), sep, "{id}");
+        }
+        for id in ["N*LTNM*E1", "NLT*NM*E1", "***NLTNME1", "NL**TNM*E1", "NL*TNM**E1", "NL*TNM*E*"] {
+            assert_eq!(EvseIdParts::parse(id), Err(InvalidIdFormat::Separators), "{id}");
+        }
+        assert_eq!(EvseIdParts::parse("NL*TNM*X1234"), Err(InvalidIdFormat::TypeMarker));
+        assert_eq!(EvseIdParts::parse("12*TNM*E1"), Err(InvalidIdFormat::Country));
+        assert_eq!(EvseIdParts::parse("NL*TNM*E"), Err(InvalidIdFormat::Length { found: 8 }));
+        assert!(matches!(
+            EvseIdParts::parse(&format!("NLTNME{}", "1".repeat(31))),
+            Err(InvalidIdFormat::Length { .. })
+        ));
+        assert_eq!(EvseIdParts::parse("NL*TNM*E1-2"), Err(InvalidIdFormat::Character { position: 9 }));
+        assert!(EvseIdParts::parse("").is_err());
+        assert!(EvseIdParts::parse("some-internal-id").is_err());
+    }
+
+    /// The vectors published with two independent implementations (go-mobilityid, mobilityid).
+    #[test]
+    fn check_characters_match_the_published_vectors() {
+        for (body, check) in [
+            ("NN123ABCDEFGHI", 'T'),
+            ("FRXYZ123456789", '2'),
+            ("ITA1B2C3E4F5G6", '4'),
+            ("ESZU8WOX834H1D", 'R'),
+            ("PT73902837ABCZ", 'Z'),
+            ("DE83DUIEN83QGZ", 'D'),
+            ("DE83DUIEN83ZGQ", 'M'),
+            ("DE8AA001234567", '0'),
+            ("NLTNM000122045", 'U'),
+            ("NLTNMC00122045", 'K'),
+            ("DE8AACA2B3C4D5", 'L'),
+        ] {
+            let parsed = ContractIdParts::parse(body).unwrap();
+            assert_eq!(parsed.check_character(), check, "{body}");
+            assert_eq!(ContractIdParts::parse(&format!("{body}{check}")).unwrap(), parsed);
+        }
+    }
+
+    #[test]
+    fn one_contract_is_one_key() {
+        let spellings = [
+            "DE8AACA2B3C4D5",
+            "DE8AACA2B3C4D5L",
+            "DE-8AA-CA2B3C4D5",
+            "DE-8AA-CA2B3C4D5-L",
+            "de8aaca2b3c4d5l",
+            "DE*8AA*CA2B3C4D5*L",
+        ];
+        let set: std::collections::HashSet<ContractIdParts> =
+            spellings.iter().map(|s| ContractIdParts::parse(s).unwrap()).collect();
+        assert_eq!(set.len(), 1);
+        for s in spellings {
+            assert_eq!(ContractIdParts::normalise(s).unwrap(), "DE8AACA2B3C4D5L", "{s}");
+        }
+        let id = set.into_iter().next().unwrap();
+        assert_eq!(id.to_separated(), "DE-8AA-CA2B3C4D5-L");
+        assert_eq!((id.country_code(), id.provider_id(), id.instance()), ("DE", "8AA", "CA2B3C4D5"));
+        assert_eq!(id.party(), PartyRef::new("DE", "8AA").unwrap());
+    }
+
+    #[test]
+    fn a_wrong_check_character_is_refused_naming_the_right_one() {
+        assert_eq!(
+            ContractIdParts::parse("DE-8AA-CA2B3C4D5-X"),
+            Err(InvalidIdFormat::CheckCharacter { expected: 'L', found: 'X' })
+        );
+        // One wrong body character with the old check character: a mismatch, not a length error.
+        assert!(matches!(
+            ContractIdParts::parse("DE8AACA2B3C4D6L"),
+            Err(InvalidIdFormat::CheckCharacter { .. })
+        ));
+    }
+
+    #[test]
+    fn separators_belong_at_section_boundaries() {
+        for id in [
+            "some-internal-id",
+            "D-E8AACA2B3C4D5",
+            "DE-8AACA2B3C4D5",
+            "DE8AA-CA2B3C4D5",
+            "DE-8AA*CA2B3C4D5",
+            "DE-8AA-CA2B3C4D5L",
+            "DE-8AA-CA2B3C4D5--",
+            "loyalty-99310000",
+            "loyalty-9931",
+        ] {
+            assert_eq!(ContractIdParts::parse(id), Err(InvalidIdFormat::Separators), "{id}");
+        }
+        assert_eq!(ContractIdParts::parse("DE8AA"), Err(InvalidIdFormat::Length { found: 5 }));
+        assert_eq!(ContractIdParts::parse("12-8AA-CA2B3C4D5"), Err(InvalidIdFormat::Country));
+        assert_eq!(
+            ContractIdParts::parse("DE-8AA-CA2B3C4_5"),
+            Err(InvalidIdFormat::Character { position: 14 })
+        );
+    }
+
+    #[test]
+    fn multi_byte_input_is_refused_not_panicked() {
+        let contract = "DE8AACA2B3C4D5L";
+        let evse = "NL*TNM*E1234";
+        for i in 0..=contract.len() {
+            let id = format!("{}é{}", &contract[..i], &contract[i..]);
+            assert_eq!(ContractIdParts::parse(&id), Err(InvalidIdFormat::Character { position: i }), "{id}");
+        }
+        for i in 0..=evse.len() {
+            let id = format!("{}é{}", &evse[..i], &evse[i..]);
+            assert_eq!(EvseIdParts::parse(&id), Err(InvalidIdFormat::Character { position: i }), "{id}");
+        }
+    }
+
+    #[test]
+    fn every_refusal_reads_as_one_line() {
+        for e in [
+            InvalidIdFormat::Length { found: 3 },
+            InvalidIdFormat::Character { position: 4 },
+            InvalidIdFormat::Country,
+            InvalidIdFormat::Separators,
+            InvalidIdFormat::TypeMarker,
+            InvalidIdFormat::CheckCharacter { expected: 'L', found: 'X' },
+        ] {
+            let text = e.to_string();
+            assert!(!text.is_empty() && !text.contains('\n'), "{text}");
         }
     }
 

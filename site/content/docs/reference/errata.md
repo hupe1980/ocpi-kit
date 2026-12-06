@@ -1,7 +1,7 @@
 +++
 title = "Spec errata"
 weight = 30
-description = "Places where the OCPI specification contradicts itself, and how ocpi-kit handles each one."
+description = "Where the OCPI 2.1.1, 2.2.1 and 2.3.0 specifications contradict themselves or their own examples, and how ocpi-kit handles each."
 +++
 
 Places where the OCPI specification contradicts itself, and what `ocpi-kit` does about each.

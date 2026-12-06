@@ -1,7 +1,7 @@
 +++
 title = "Parse, validate, construct"
 weight = 10
-description = "Why decoding, conformance checking and object construction are three separate questions in ocpi-kit."
+description = "Why ocpi-kit parses OCPI JSON permissively, validates with RFC 6901 JSON Pointers, and constructs Rust objects strictly."
 +++
 
 One rule governs the whole crate:

@@ -1,8 +1,11 @@
 +++
 title = "Versions and conversion"
 weight = 50
-description = "OCPI 2.3.0, 2.2.1 and 2.1.1 side by side, one canonical model above them, and what it costs to cross."
+description = "OCPI 2.3.0, 2.2.1 and 2.1.1 in ocpi-kit: one canonical Rust model, Upgrade/Downgrade with loss accounting, and version bridging."
 +++
+
+How `ocpi-kit` models OCPI 2.3.0, 2.2.1 and 2.1.1, translates between them, and reports what each
+translation loses.
 
 ## Three wire models, one canonical one
 

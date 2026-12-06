@@ -1,8 +1,11 @@
 +++
 title = "Spec traceability"
 weight = 50
-description = "Every public item names the specification anchor it implements, and xtask checks that it still matches."
+description = "How ocpi-kit traces every Rust item to an OCPI specification anchor, pins the spec sources, and checks fields, enums, URLs and errata in CI."
 +++
+
+How `ocpi-kit` ties its code to the OCPI specification text, and the `xtask` checks that keep the
+two in agreement.
 
 ## Every item names its source
 
@@ -14,8 +17,7 @@ implements:
 pub struct Location { /* … */ }
 ```
 
-A reviewer — or a partner's compliance team — can go from a Rust type straight to the sentence that
-defines it, rather than taking "we implemented the spec" on trust.
+A reviewer can go from a Rust type straight to the sentence that defines it.
 
 ## It is checkable, not decorative
 
@@ -36,10 +38,9 @@ SHA-256 for each of the 479 files the censuses read. `--check` verifies the chec
 lock and names every file that was added, removed or changed; `--update` re-records it, so a
 specification change arrives as a reviewable diff.
 
-**Why a pin.** OCPI edits released branches in place, with no version bump: a module can move
-between 2.3.0 core and a release branch under an unchanged version number. A crate written against
-the earlier layout compiles and passes its tests while being wrong about which release defines
-what, so `spec-sync --latest` runs weekly and fails when a pinned branch moves.
+**Why a pin.** OCPI edits released branches in place, with no version bump — a module can move
+between 2.3.0 core and a release branch under an unchanged version number. `spec-sync --latest`
+runs weekly and fails when a pinned branch moves.
 
 ### `spec-coverage`
 
@@ -157,9 +158,8 @@ $ cargo run -p xtask -- dead-config
 ```
 
 Fails the build when a public field of `Quirks`, `ClientConfig`, `RetryPolicy`, `ServerConfig`,
-`PricingPolicy` or `UrlPolicy` is only ever *assigned* and never read. A setting that does nothing
-is worse than a missing feature: somebody reads the doc comment, sets the flag, believes the
-problem is handled, and ships.
+`PricingPolicy` or `UrlPolicy` is only ever *assigned* and never read: a setting that does nothing
+gets set, believed, and shipped.
 
 It also refuses a field name **shared** by two of those structs: it matches a read by name and has
 no type information, so a shared name would make it blind to a dead field on either.
@@ -189,10 +189,8 @@ anchored in the specification, the other in the code.
 
 ```console
 $ cargo run -p xtask -- errata
-[ok] E13 the TIME/PARKING_TIME `step_size` sentence and its own worked example justify the same
-        answer differently — still in ocpi-2.3.0/mod_cdrs.asciidoc (open)
 …
-22 erratum/errata re-derived from the specification; every one is where it is recorded
+23 erratum/errata re-derived from the specification; every one is where it is recorded
 $ cargo run -p xtask -- errata --upstream   # also each branch head and watched hotfix branch
 ```
 
@@ -201,10 +199,8 @@ page](@/docs/reference/errata.md): a type that exists only because 2.1.1 renamed
 builder that exists only because one module identifier is addressed through two endpoint variables,
 a tariff reading that exists only because a sentence and its own worked example disagree.
 
-Each is expressed as a predicate over the specification — text that must still be there, or must
-still be absent — so an erratum upstream **fixes** makes this check fail, naming the entry that
-needs re-reading. A documented workaround for a problem that no longer exists is worse than none,
-because it is invisible.
+Each is a predicate over the specification — text that must still be there, or must still be
+absent — so an upstream **fix** makes this check fail, naming the entry that needs re-reading.
 
 ### `validate-coverage`
 
@@ -226,7 +222,7 @@ and a Location with a patch for the two targets that read two documents from one
 ## In CI
 
 `spec-sync --fetch` and `--check` run first, so `spec-coverage`, `enum-coverage`, `field-shapes`,
-`endpoints` and `errata` run **for real** on every push rather than being skipped when no checkout
-is present. `no-floats`, `dead-config` and `validate-coverage` need no sources at all. `sync-fixtures` is a maintenance task — the
-fixtures it produces are committed, so `tests/fixtures.rs` runs everywhere. `spec-sync --latest`
-runs weekly, and `fuzz` nightly.
+`endpoints` and `errata` run **for real** on every push. `no-floats`, `dead-config` and
+`validate-coverage` need no sources. `sync-fixtures` is a maintenance task — its fixtures are
+committed, so `tests/fixtures.rs` runs everywhere. `spec-sync --latest` and `errata --upstream` run
+weekly, and the fuzz targets nightly.

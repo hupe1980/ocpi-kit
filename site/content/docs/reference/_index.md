@@ -2,7 +2,7 @@
 title = "Reference"
 weight = 40
 sort_by = "weight"
-description = "Verification, interop quirks, specification errata, the design decisions behind the crate, security, and the repository automation."
+description = "Reference for ocpi-kit: how it is verified, OCPI interop quirks, spec errata, design decisions, security and spec traceability."
 template = "section.html"
 page_template = "page.html"
 +++

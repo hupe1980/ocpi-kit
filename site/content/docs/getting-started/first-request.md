@@ -1,8 +1,11 @@
 +++
 title = "Your first request"
 weight = 20
-description = "Decode and validate an OCPI document, register with a peer, and serve an OCPI API."
+description = "Decode and validate an OCPI document, register with a peer and pull Locations, and serve an OCPI API with ocpi-kit in Rust."
 +++
+
+Three first steps with `ocpi-kit`: decode and validate an OCPI document, register with a peer and
+pull its Locations, and serve an OCPI API of your own.
 
 ## Decode and validate a file
 

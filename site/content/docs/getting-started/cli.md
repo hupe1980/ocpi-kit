@@ -1,15 +1,15 @@
 +++
 title = "The CLI"
 weight = 30
-description = "Validate payloads, inspect a peer, crawl a module, price a CDR and check conformance from a terminal."
+description = "The ocpi command-line tool: validate OCPI payloads, inspect a peer, pull a module, price and lint tariffs, check conformance, serve a mock."
 +++
+
+The `ocpi` binary puts the crate on a command line: check a partner's payloads, debug a handshake,
+or settle an invoice dispute without writing code.
 
 ```console
 cargo install ocpi-kit --features cli
 ```
-
-The `ocpi` binary is the crate's own functionality on a command line — useful for checking a
-partner's payloads, debugging a handshake, or settling an invoice dispute without writing code.
 
 ## `validate` — is this file conformant?
 
@@ -38,12 +38,13 @@ handshake is failing.
 
 ```console
 $ ocpi pull locations https://cpo.example.com/ocpi/versions
-$ ocpi pull cdrs https://cpo.example.com/ocpi/versions --from 2024-03-01T00:00:00Z
+$ ocpi pull cdrs https://cpo.example.com/ocpi/versions --since 2024-03-01T00:00:00Z
 $ ocpi pull payment-terminals https://ptp.example.com/ocpi/versions
 ```
 
 Follows every `Link: rel="next"` header to the end and prints the objects, one JSON document per
-line, so the output pipes into `jq`.
+line, so the output pipes into `jq`. `--since` filters by `date_from`, `--limit` sets the page size,
+`--max` stops early, and `--from NL/TNM` sets the party sent in the `OCPI-from-*` headers.
 
 Modules: `locations`, `sessions`, `cdrs`, `tariffs`, `tokens`, `hub-client-info`,
 `payment-terminals` and `financial-advice-confirmations`. The last two are the Payments module's

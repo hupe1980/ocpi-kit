@@ -57,3 +57,7 @@ target
 /specs/
 /.specify/
 /.claude/
+
+# Bug reports and feature requests for other crates, written while working here; deleted once
+# the other side has acted on them.
+/FEEDBACK_*.md

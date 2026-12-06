@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [wire, envelope, patch, bridge, pricing, headers]
+        target: [wire, envelope, patch, bridge, pricing, headers, ids]
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@nightly

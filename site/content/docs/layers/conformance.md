@@ -1,7 +1,7 @@
 +++
 title = "Conformance"
 weight = 60
-description = "Drive a live OCPI peer through the specification and report where it disagrees. Read-only."
+description = "Check a live OCPI peer against the specification with the ocpi-kit conformance runner — read-only, from the CLI or as a Rust library."
 +++
 
 Every party in a roaming network has the same problem: the partner's implementation is not quite

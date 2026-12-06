@@ -1,7 +1,7 @@
 +++
 title = "Extensions"
 weight = 40
-description = "Undocumented JSON fields survive a round-trip verbatim, which is what keeps a hub from shredding vendor data."
+description = "How ocpi-kit keeps unknown OCPI JSON fields verbatim in an Extensions map, so a hub forwards vendor data without losing it."
 +++
 
 OCPI 2.3.0 has a chapter about extensibility, and it asks implementations to tolerate values and

@@ -1,8 +1,10 @@
 +++
 title = "Install and features"
 weight = 10
-description = "Add ocpi-kit to a Cargo project and choose the feature set your role needs."
+description = "Add the ocpi-kit Rust crate with cargo add and choose the cargo features your OCPI role needs: wire models, client, server, hub, tariffs."
 +++
+
+How to add `ocpi-kit` to a Rust project, and which cargo features to turn on for your OCPI role.
 
 ```console
 cargo add ocpi-kit
@@ -29,6 +31,7 @@ envelope OCPI messages without pulling in an HTTP stack.
 | `tariffs` | `v2_3_0`, `tzdb`, `tz-rs` | the pricing engine, the Tariff linter and the CDR verifier |
 | `testkit` | `transport`, `v2_3_0` | validated samples, in-memory stores and `MockPeer` |
 | `schema` | `schemars` | `JsonSchema` for every wire type |
+| `exact-json` | `serde_json/arbitrary_precision` | exact JSON numbers, no float at the boundary — build-wide, so opt-in; see [Numbers](@/docs/concepts/numbers.md) |
 | `full` | all of the above | everything except the CLI |
 | `cli` | `full`, `clap` | the `ocpi` binary |
 
@@ -59,8 +62,7 @@ Two questions that look alike and are not:
 
 * `VersionNumber::is_supported()` — does this build have a **wire model** for that version?
 * `convert::wire::bridgeable(&from, &to)` — can this build carry a **document between** two of
-  them? Today that is 2.2.1 ↔ 2.3.0 and nothing else; OCPI 2.1.1 is modelled and deliberately not
-  bridged. See [Versions and conversion](@/docs/concepts/versions.md).
+  them? Only 2.2.1 ↔ 2.3.0; OCPI 2.1.1 is modelled and deliberately not bridged. See [Versions and conversion](@/docs/concepts/versions.md).
 
 ## Minimum supported Rust version
 

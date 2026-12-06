@@ -1,6 +1,6 @@
 +++
 title = "Documentation"
-description = "Guides and reference for ocpi-kit — the ideas behind the crate, a walkthrough of every layer, and the interop knowledge you need to talk to real OCPI peers."
+description = "Guide to ocpi-kit, the Rust toolkit for OCPI: the ideas behind it, a walkthrough of every layer, and interop notes for real peers."
 sort_by = "weight"
 template = "section.html"
 page_template = "page.html"

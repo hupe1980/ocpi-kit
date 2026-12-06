@@ -1,13 +1,12 @@
 +++
 title = "Tariffs"
 weight = 50
-description = "An auditable pricing engine: what a charging session cost, per dimension, and exactly why."
+description = "The ocpi-kit OCPI tariff engine in Rust: auditable cost breakdowns, tax_included, step_size, CDR verification and a Tariff linter."
 +++
 
-OCPI is the only protocol that carries both the tariff and the metering data, which means the cost
-of a charging session is computable from what crosses the wire. That is how an eMSP checks a CPO's
-invoice, how a CPO checks its own, and how the Payments module's financial advice confirmations get
-reconciled against the CDRs they belong to.
+The `tariffs` feature prices a charging session or CDR against OCPI Tariffs, explains every figure,
+and checks a CDR's own numbers. OCPI carries both the tariff and the metering data, so the cost of a
+session is computable from what crosses the wire — which is how an eMSP checks a CPO's invoice.
 
 ```rust
 let breakdown = PricingEngine::new().price(&session, &tariffs)?;
@@ -35,13 +34,10 @@ CostBreakdown
 └── notes: Vec<PricingNote>                 code, moment and message — countable, not greppable
 ```
 
-`AppliedComponent::because` is a sentence, not a code: *why* that Tariff Element matched this
-segment. That is the field that ends an invoice dispute.
+`AppliedComponent::because` says *why* that Tariff Element matched this segment. The breakdown
+serialises, so a disputed invoice becomes a diff of two JSON documents rather than an argument.
 
-It serialises, so a disputed invoice becomes a diff of two JSON documents rather than an argument.
-
-**The arithmetic is exact.** Every value is a decimal. There is no `f64` anywhere in this module.
-See [Numbers and money](@/docs/concepts/numbers.md).
+**The arithmetic is exact.** There is no `f64` anywhere in this module. See [Numbers and money](@/docs/concepts/numbers.md).
 
 **It reads `tax_included`.** One field of the parent Tariff decides what `quantity × price` means:
 
@@ -53,9 +49,8 @@ and where a rate is named the tax is taken back **out** so the breakdown still h
 `N/A` — no tax applies at all, and a `vat` beside it is a contradiction the Tariff-level field
 wins.
 
-Ignoring the field reads a gross amount as a net one and adds the tax a second time, overcharging
-every session under a tax-inclusive tariff by exactly the tax rate. `CostBreakdown::tax_basis` says
-which reading was used; where the prices include tax and no component names a rate — *"tax rates
+Ignoring the field adds the tax a second time to every tax-inclusive tariff.
+`CostBreakdown::tax_basis` says which reading was used; where the prices include tax and no component names a rate — *"tax rates
 are not typically known beforehand to the CPO"* — a `TaxIncludedWithoutRate` note says the two
 totals cannot be told apart, rather than passing the gross figure off as a net one.
 
@@ -63,16 +58,10 @@ totals cannot be told apart, rather than passing the gross figure off as a net o
 and OCPI 3.0 removes `step_size` altogether. Both are settings on `PricingPolicy` rather than
 assumptions baked into the code.
 
-**And the breakdown survives being written down.** A duration in hours is a repeating decimal —
-eight minutes is 0.1333… — so a report that carried its measurements verbatim would hold values a
-JSON number cannot, which this crate's own validator flags as imprecise. `quantity_decimals`
-(default 6, enough for a second and a tenth of a watt hour) decides what the breakdown *says* was
-measured; money is computed from the exact quantity and rounded separately by `component_decimals`.
-Rounding the report and rounding the charge are different decisions, so they are different
-settings. A test asserts that a whole breakdown round-trips: an audit artefact that does not
-survive being stored is not an audit artefact.
-
-**And it audits the CDR it is pricing.** See below.
+**The breakdown survives being stored.** A duration in hours is a repeating decimal — eight minutes
+is 0.1333… — which a JSON number cannot hold. `quantity_decimals` (default 6) decides what the
+breakdown *says* was measured; money is computed from the exact quantity and rounded separately by
+`component_decimals`. A test asserts that a whole breakdown round-trips through JSON.
 
 ## When the CDR is the problem
 
@@ -83,13 +72,10 @@ before a tariff switched and how much after — so the specification puts the ob
 > the total costs of a CDR. … When an energy changes in price after 17:00. The CPO has to start a
 > new Charging Period at 17:00.*
 
-Every implementation assumes that holds and prices each period at the rate that applied when it
-began. `ocpi-tariffs` documents the assumption plainly: *"No attempt will be made to subdivide or
-interpolate data inside a single provided period."* The assumption is right — there is nothing
-better to do with the data. The silence is the problem.
-
-This engine re-evaluates the restrictions at the moment each period **ends**. If a different Price
-Component would apply by then, the period outlasted its price, and the breakdown says so:
+The engine prices each period at the rate that applied when it began — there is nothing better to
+do with the data — and re-evaluates the restrictions at the moment the period **ends**. If a
+different Price Component applies by then, the period outlasted its price, and the breakdown says
+so:
 
 ```text
 [period_spans_price_change] the ENERGY Charging Period starting here outlasts the Price Component
@@ -98,16 +84,15 @@ SHALL start a new Charging Period at a price change, so this one should have bee
 ENERGY is billed in full at the earlier rate, because nothing in the period says how it divides
 ```
 
-The total beside it is unchanged — nothing is guessed or interpolated. A defect that produces a
-*plausible* number becomes a line somebody can act on. A CDR can total correctly by luck and still
-be malformed, which is why `ocpi price` exits non-zero on a note as well as on a mismatch.
+The total is unchanged — nothing is guessed or interpolated — but the defect becomes a line somebody
+can act on. A CDR can total correctly by luck and still be malformed, so `ocpi price` exits
+non-zero on a note as well as on a mismatch.
 
 Two other things are checked the same way: Charging Periods that are not in chronological order
 (`step_size` is defined in terms of *"the last relevant PriceComponent"*, so out of order it is
 quietly wrong), and dimensions the tariff prices nothing for.
 
-Notes carry a **machine-readable code**, not just a sentence, because a reconciliation pipeline
-has to be able to count how many of this month's CDRs span a price change:
+Notes carry a **machine-readable code**, so a reconciliation pipeline can count them:
 
 ```rust
 let breakdown = PricingEngine::new().price(&session, &tariffs)?;
@@ -120,31 +105,25 @@ if breakdown.needs_review() {
 
 ## The breakdown adds up
 
-The tax lines of a breakdown always sum to exactly `total_incl_vat - total_excl_vat`. That sounds
-free and is not — three things break it, and none is visible in an assertion on a total:
+The tax lines of a breakdown always sum to exactly `total_incl_vat - total_excl_vat`. Three things
+would otherwise break that:
 
 * **Precision.** Lines accumulated at `component_decimals` (four places) beside totals rounded to
   `currency_decimals` (two) leave a 2% VAT printing as `500.4720` next to totals differing by
-  `500.47`. Half a cent, and an audit finding. Lines are rounded to currency precision, and the
+  `500.47`. Lines are rounded to currency precision, and the
   last one absorbs the residue so they sum to the difference exactly.
 * **A price limit.** A `min_price` clamp raises the pre-tax total; leaving the tax lines describing
   what was metered makes a €0.50 session under a €5.00 minimum come out as €5.00 net with **€0.00
   VAT** and a line still claiming €0.105. The clamp moves the lines with the base, in proportion.
 * **A malformed tariff.** A negative `vat` percentage describes a session that costs less with tax
   than without. The inclusive total is held at the exclusive one and a `NegativeTax` note names the
-  cause, rather than publishing a bill nobody can use.
+  cause.
 
-A property test asserts the invariant over generated tariffs and sessions, and the generator
-produces **malformed** tariffs deliberately: one that only produces well-formed input proves the
-engine works on well-formed input, which is not the interesting half.
-
-Where a `min_price.after_taxes` demands tax that no rate in the session accounts for, the line is
-emitted with `percentage: None` — the amount is a fact, the rate is not knowable, and inventing one
-would be a lie in a document somebody files.
+A property test asserts the invariant over generated tariffs and sessions, malformed ones
+included. Where a `min_price.after_taxes` demands tax that no rate accounts for, the line carries
+`percentage: None` rather than an invented rate.
 
 ## `step_size`, precisely
-
-This is the rule most implementations get wrong, and the spec states it carefully:
 
 * an `ENERGY` `step_size` is applied **once per session**, to the total, not per period
 * `TIME` and `PARKING_TIME` `step_size` is applied **once, to the two combined**, and
@@ -172,28 +151,19 @@ mid-period.
 
 Two of those need a decision the specification does not make.
 
-**`start_time == end_time` is the whole day.** The spec is silent, and the two readings are far
-apart: as an empty interval the element never matches, through the wrap-around rule it always
-does. This crate takes the whole day, because it is what the wrap rule produces with no special
-case *and* because it fails safe. An element that never matches leaves its dimension with no Price
-Component, and the specification's answer to that is that the dimension is free — so the other
-reading silently gives the energy away.
+**`start_time == end_time` is the whole day.** The spec is silent. The whole day is what the
+wrap-around rule produces with no special case, and it fails safe: read as an empty interval, the
+element never matches, its dimension has no Price Component, and an unpriced dimension is free.
 
 **Reserved time is priced separately from charging time, and only by an element that says so.** A
-`ChargingPeriod` can carry `TIME` and `RESERVATION_TIME` at once, and the two are priced by
-different Tariff Elements. Summing them and looking the total up once would bill the charging
-minutes at the reservation rate, usually the dearer of the two. Each is looked up in the context
-that describes it, and both appear as their own segment in the breakdown — with
-`AppliedComponent::reservation` saying which is which, so a CDR's `total_reservation_cost` can be
-checked against something. They still share the `TIME` dimension, and so the one `step_size`
-budget the specification allows.
+`ChargingPeriod` can carry `TIME` and `RESERVATION_TIME` at once, priced by different Tariff
+Elements. Each is its own segment in the breakdown, with `AppliedComponent::reservation` saying
+which is which, so a CDR's `total_reservation_cost` can be checked. They still share the `TIME`
+dimension and its one `step_size`.
 
-Which element may price reserved time is the specification's one explicit statement on the matter:
 *"When this field is present, the TariffElement describes reservation costs."* So an element
-**without** a `reservation` restriction — including an unrestricted fallback — does not price it,
-and reserved time that nothing prices is free, with a `NoPriceComponent` note. That is what the
-specification says an unpriced dimension costs, and it errs towards not billing a driver for
-something the CPO never published a price for.
+**without** a `reservation` restriction — including an unrestricted fallback — does not price
+reserved time; reserved time nothing prices is free, with a `NoPriceComponent` note.
 
 ## Multiple tariffs
 
@@ -204,13 +174,10 @@ through the list the way the specification describes. `min_price` and `max_price
 
 ## Conformance
 
-Ten of the specification's own worked tariff examples are tests in this repository, and they
-pass — including the free-of-charge case, the ad-hoc payment cases, and the ones with combined
-time and parking `step_size`.
-
-Two more are [snapshots](@/docs/reference/verification.md): the `step_size` example rendered in
-full, next to the same session priced under the OCPI 3.0 policy that has no `step_size` at all.
-Side by side, that pair is the clearest statement of what block billing costs a driver.
+Ten of the specification's own worked tariff examples are tests in this repository — including the
+free-of-charge case, the ad-hoc payment cases, and combined time and parking `step_size`. Two more
+are [snapshots](@/docs/reference/verification.md): the `step_size` example in full, next to the
+same session priced under the OCPI 3.0 policy with no `step_size`.
 
 ## Checking a CDR
 
@@ -224,18 +191,16 @@ they fail for different reasons:
 1. **The two totals**, against `total_cost`.
 2. **The five per-dimension costs** — `total_energy_cost`, `total_time_cost`,
    `total_parking_cost`, `total_fixed_cost`, `total_reservation_cost` — each against the dimension
-   it names. Two implementations that disagree on a total usually agree on three dimensions out of
-   four, and the fourth is the answer.
+   it names, which locates a disagreement on the total.
 3. **The CDR against itself**: `total_energy` and `total_parking_time` against what its own
    Charging Periods add up to, and `total_time` against its own `start_date_time` and
    `end_date_time` — because `total_time` is *"the total duration of the charging session
    (including the duration of charging and not charging)"*, which is the session, not the `TIME`
    dimension.
 
-The third group needs no tariff and admits no interpretation. A CDR whose headline quantities do
-not match its own periods or its own clock is malformed whoever prices it, and a total that comes
-out right anyway does not make it less so — `CdrVerification::is_self_inconsistent` is the question
-to ask when a partner disputes the interpretation but not the data.
+The third group needs no tariff and admits no interpretation: a CDR that disagrees with its own
+periods or clock is malformed whoever prices it. `CdrVerification::is_self_inconsistent` asks just
+that.
 
 One thing is deliberately *not* compared. `total_fixed_cost` excludes *"fixed price components of
 parking and reservation"* and `total_parking_cost` and `total_reservation_cost` each include
@@ -243,8 +208,8 @@ theirs — and OCPI gives no way to say which `FLAT` component belongs to which.
 a `FLAT` and any parking or reserved time, those three comparisons are skipped rather than
 reported as a disagreement this crate cannot adjudicate.
 
-`verify_cdr_within` takes a tolerance, for a contract that allows a rounding difference. The
-default is exact, because a cent that appears from nowhere is the thing this exists to find.
+`verify_cdr_within` takes a tolerance, for a contract that allows a rounding difference; `verify_cdr`
+is exact.
 
 ## Linting a Tariff
 
@@ -281,7 +246,5 @@ The default profile covers:
 --profile ocpi3` — adds `step_size_not_ocpi3_ready` for every one above 1. It is a profile, not a
 default, because the advice is legal to ignore.
 
-It reports one in the specification's **own** `tariff_13` example: a `TIME` `step_size` of 60 on a
-tariff that also prices `PARKING_TIME`. Harmless there — the session charges for exactly 150
-minutes — and exactly the shape on which two readings of the `step_size` sentence disagree about a
-real one.
+It reports one in the specification's **own** `tariff_13` example — see
+[Spec errata](@/docs/reference/errata.md).

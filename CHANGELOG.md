@@ -4,6 +4,41 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] — 2026-12-06
+
+eMAIDs and EVSE IDs parse strictly, so one contract is one whitelist key. From downstream bug
+reports.
+
+### Fixed
+
+- One contract had two keys: `DE8AACA2B3C4D5` and `DE8AACA2B3C4D5L` normalised differently. The
+  check character is now computed when absent and always part of the key.
+- A wrong check character was accepted. It is now verified (ISO 15118-1 / eMI3) and refused with
+  the expected one: `DE-8AA-CA2B3C4D5-X` → `CheckCharacter { expected: 'L', found: 'X' }`.
+- Separators were stripped wherever they stood, so `some-internal-id` parsed as an eMAID and
+  `N*LTNM*E1` as an EVSE ID. An eMAID now takes them at every section boundary or none; an EVSE
+  ID follows ISO 15118-2 (`*` optional after country and operator, and within the outlet id).
+- `EvseIdParts` compared case-sensitively.
+- The documentation's example eMAID, `DE-8AA-CA2B3C4D5-N`, had an invalid check character.
+- The CLI docs named `--from` as `ocpi pull`'s time filter; it is `--since`.
+
+### Changed
+
+- **Breaking:** `ContractIdParts::parse`, `EvseIdParts::parse` and `ContractIdParts::normalise`
+  return `Result<_, InvalidIdFormat>` instead of `Option`. Migrate with `.ok()`, or match the
+  reason.
+- **Breaking:** the fields of both types are private; read them with `country_code()`,
+  `provider_id()`, `instance()`, `check_character()`, `spot_operator()`, `power_outlet_id()`.
+  `party()` is infallible. `check_digit` is gone: the check character is always known.
+- **Breaking:** a parsed eMAID compares and hashes by contract, not by spelling, and renders with
+  its check character (`DE8AACA2B3C4D5L`). Re-key whitelists stored with 0.7 keys.
+- Both types implement `FromStr` and `Display` (the compact form) and `Ord`.
+
+### Added
+
+- `InvalidIdFormat`, the reason an id is not eMI3/IDACS.
+- An `ids` fuzz target.
+
 ## [0.7.0] — 2026-12-04
 
 Asynchronous results get typed calls, and a coordinate is checked where it is built. Both from
@@ -428,6 +463,7 @@ extract the specification's own examples into the round-trip suite.
 
 Name reservation. No functionality.
 
+[0.8.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.4.0...v0.5.0
