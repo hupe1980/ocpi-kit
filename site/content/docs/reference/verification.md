@@ -127,6 +127,8 @@ for the ones somebody wrote an example of:
 * every violation carries a well-formed RFC 6901 pointer
 * every spelling of an eMAID — separators, case, with or without its check character — parses to
   one value with one hash, and only the computed check character is accepted
+* loading an eMAID or EVSE ID from JSON is parsing it, and every position a refusal names lies
+  inside the input
 
 and nine that assert **panic-freedom** for every parser a peer controls the input of — the
 `Authorization` and `Link` headers, the pagination headers, the envelope from arbitrary bytes,

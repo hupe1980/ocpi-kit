@@ -153,6 +153,8 @@ pre code { background: none; border: 0; padding: 0; font-size: inherit; }
   summary { cursor: pointer; font-weight: 600; }
   p { margin: 0.75rem 0 0; color: var(--fg-muted); }
 }
+.docs-body .faq { padding: 2rem 0 0; }
+.docs-body .faq-list { margin: 1rem 0 0; padding: 0; }
 .pillars { background: var(--bg-soft); border-bottom: 1px solid var(--border); }
 
 .grid-2, .grid-3, .grid-4 {

@@ -70,19 +70,16 @@ case-insensitive — `Eq` and `Hash` follow, and an RFID UID keyed in a `HashMap
 deterministically with no work on your part. See [Parse, validate,
 construct](@/docs/concepts/parse-validate-construct.md).
 
-**`contract_id` needs parsing, and case-folding is not enough.** The recommended format is the
-eMI3/IDACS eMAID, which may be written with or without separators and with or without its check
-character: `DE8AACA2B3C4D5`, `DE-8AA-CA2B3C4D5-L` and `de8aaca2b3c4d5l` are one contract. Key the
-whitelist on the parsed value:
+**`contract_id` needs parsing, and case-folding is not enough.** One eMAID has several
+spellings — `DE8AACA2B3C4D5`, `DE-8AA-CA2B3C4D5-L`, `de8aaca2b3c4d5l` — so key the whitelist on
+the parsed value, which also verifies a written check character:
 
 ```rust
 let key: Result<ContractIdParts, _> = cdr.cdr_token.contract_id.as_str().parse();
 ```
 
-Equal contracts are equal values with equal hashes, printing `DE8AACA2B3C4D5L`. A written check
-character is verified, so `DE-8AA-CA2B3C4D5-X` is refused rather than matched. An `Err` names why
-the id is not an eMAID. OCPI only *recommends* the format, so treat it as "not comparable", not as
-"no match".
+An `Err` says why the id is not an eMAID; treat it as "not comparable", not "no match". See
+[eMAIDs and EVSE IDs](@/docs/concepts/identifiers.md).
 
 **`auth_method` is not part of the identity.** It records *how* the session was authorised —
 `AUTH_REQUEST`, `COMMAND`, `WHITELIST` — not what the token is. The discriminator you want is

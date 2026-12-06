@@ -41,6 +41,19 @@
         Improve this page on GitHub
       </a>
     </p>
+    {%- if page.extra.faq %}
+    <section class="faq" aria-labelledby="faq-h">
+      <h2 id="faq-h">Questions</h2>
+      <div class="faq-list">
+        {%- for item in page.extra.faq %}
+        <details>
+          <summary>{{ item.q }}</summary>
+          <p>{{ item.a | markdown(inline=true) | safe }}</p>
+        </details>
+        {%- endfor %}
+      </div>
+    </section>
+    {%- endif %}
   </article>
 </div>
 
@@ -55,4 +68,21 @@
   "author": { "@type": "Person", "name": "{{ config.extra.author }}" }
 }
 </script>
+{%- if page.extra.faq %}
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+    {%- for item in page.extra.faq %}
+    {
+      "@type": "Question",
+      "name": {{ item.q | json_encode | safe }},
+      "acceptedAnswer": { "@type": "Answer", "text": {{ item.a | markdown(inline=true) | striptags | json_encode | safe }} }
+    }{% if not loop.last %},{% endif %}
+    {%- endfor %}
+  ]
+}
+</script>
+{%- endif %}
 {% endblock %}
