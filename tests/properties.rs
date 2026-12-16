@@ -607,7 +607,18 @@ mod pricing {
             tariff in any_tariff(),
             session in any_session(),
         ) {
+            // A binding limit is billed as published, so a limit that itself taxes against its
+            // base (which `lint` reports) carries that tax into the totals.
+            let incoherent = [&tariff.min_price, &tariff.max_price].into_iter().flatten().any(|l| {
+                l.after_taxes.is_some_and(|after| {
+                    let (base, tax) = (l.before_taxes, after - l.before_taxes);
+                    if base.is_positive() { tax.is_negative() } else if base.is_negative() { tax.is_positive() } else { !tax.is_zero() }
+                })
+            });
             let breakdown = PricingEngine::new().price(&session, &[tariff]).expect("prices");
+            if incoherent && breakdown.limit_applied.is_some() {
+                return Ok(());
+            }
             let excl = breakdown.total_excl_vat;
             let tax = breakdown.total_incl_vat - excl;
             if excl.is_positive() {

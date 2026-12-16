@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `lint` reports `price_limit_tax_against_base`: a `min_price` or `max_price` whose `after_taxes`
+  taxes a zero amount or runs against the sign of `before_taxes`. A binding limit is billed as
+  published, so the breakdown repeats it.
+
 ## [0.10.0] — 2026-12-16
 
 OCPI 2.3.0 edition 2: Payments is core, Invoice Reconciliation works end to end, and every wire

@@ -237,7 +237,7 @@ The default profile covers:
 | `reservation_dimension` | A reservation element pricing `ENERGY` or `PARKING_TIME`, which a reservation cannot have |
 | `tax_rate_without_tax` | A `vat` percentage on a Tariff that says no tax applies |
 | `tax_included_without_rate` | Prices include tax and nothing says at what rate, so no party can derive a pre-tax total |
-| `price_limits_cross`, `never_active`, `implausible_vat`, `duplicate_dimension`, `flat_step_size`, `nothing_priced_by_use` | Each one a statement the Tariff makes that it cannot mean |
+| `price_limits_cross`, `price_limit_tax_against_base`, `never_active`, `implausible_vat`, `duplicate_dimension`, `flat_step_size`, `nothing_priced_by_use` | Each one a statement the Tariff makes that it cannot mean |
 
 `ocpi lint` exits non-zero, so publishing a tariff can be gated on it.
 

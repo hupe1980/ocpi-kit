@@ -113,6 +113,11 @@ pub enum TariffLintCode {
     ImplausibleVat,
     /// `min_price` is above `max_price`, so no session can satisfy both.
     PriceLimitsCross,
+    /// A `min_price` or `max_price` whose `after_taxes` runs against the sign of `before_taxes`:
+    /// tax on a zero amount, or a post-tax limit below a positive pre-tax one.
+    ///
+    /// A binding limit is applied as published, so the breakdown repeats the contradiction.
+    PriceLimitTaxAgainstBase,
     /// The tariff's validity window is empty or already over.
     NeverActive,
     /// A `step_size` above 1, which OCPI 3.0 removes. Reported only under
@@ -155,6 +160,7 @@ impl TariffLintCode {
             Self::TaxIncludedWithoutRate => "tax_included_without_rate",
             Self::ImplausibleVat => "implausible_vat",
             Self::PriceLimitsCross => "price_limits_cross",
+            Self::PriceLimitTaxAgainstBase => "price_limit_tax_against_base",
             Self::NeverActive => "never_active",
             Self::StepSizeNotOcpi3Ready => "step_size_not_ocpi3_ready",
         }
@@ -358,6 +364,23 @@ pub fn lint_with(tariff: &Tariff, profile: LintProfile) -> Vec<TariffLint> {
         });
     }
 
+    for (field, limit) in [("min_price", &tariff.min_price), ("max_price", &tariff.max_price)] {
+        if let Some(limit) = limit
+            && let Some(after) = limit.after_taxes
+            && tax_against_base(limit.before_taxes, after - limit.before_taxes)
+        {
+            out.push(TariffLint {
+                code: TariffLintCode::PriceLimitTaxAgainstBase,
+                pointer: format!("/{field}/after_taxes"),
+                message: format!(
+                    "{after} after taxes on {} before taxes is tax against the sign of its base; \
+                     a session this limit binds is billed exactly that",
+                    limit.before_taxes
+                ),
+            });
+        }
+    }
+
     if let (Some(min), Some(max)) = (tariff.min_price.as_ref(), tariff.max_price.as_ref()) {
         if min.before_taxes > max.before_taxes {
             out.push(TariffLint {
@@ -392,6 +415,17 @@ pub fn lint_with(tariff: &Tariff, profile: LintProfile) -> Vec<TariffLint> {
     }
 
     out
+}
+
+/// Whether `tax` runs against the sign of the amount it is charged on (none is due on zero).
+fn tax_against_base(base: Number, tax: Number) -> bool {
+    if base.is_positive() {
+        tax.is_negative()
+    } else if base.is_negative() {
+        tax.is_positive()
+    } else {
+        !tax.is_zero()
+    }
 }
 
 fn lint_restrictions(
@@ -529,6 +563,44 @@ mod tests {
 
     fn codes(tariff: &Tariff) -> Vec<TariffLintCode> {
         lint(tariff).into_iter().map(|l| l.code).collect()
+    }
+
+    #[test]
+    fn a_price_limit_that_taxes_a_zero_amount_is_reported() {
+        let limit = |before: &str, after: &str| {
+            Some(crate::v2_3_0::tariffs::PriceLimit {
+                before_taxes: n(before),
+                after_taxes: Some(n(after)),
+                extensions: crate::types::Extensions::new(),
+            })
+        };
+        let priced = || {
+            tariff(vec![
+                TariffElement::builder()
+                    .price_components(vec![component(TariffDimensionType::Energy, "0.25", 1)])
+                    .build(),
+            ])
+        };
+
+        let mut t = priced();
+        t.min_price = limit("0.00", "0.01");
+        let found = lint(&t);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].code, TariffLintCode::PriceLimitTaxAgainstBase);
+        assert_eq!(found[0].pointer, "/min_price/after_taxes");
+
+        let mut t = priced();
+        t.max_price = limit("10.00", "9.00");
+        assert_eq!(codes(&t), vec![TariffLintCode::PriceLimitTaxAgainstBase]);
+
+        // Tax with its base, and none at all, are both fine; so is a credit's negative tax.
+        for (before, after) in
+            [("10.00", "11.90"), ("10.00", "10.00"), ("0.00", "0.00"), ("-10.00", "-11.90")]
+        {
+            let mut t = priced();
+            t.min_price = limit(before, after);
+            assert_eq!(lint(&t), vec![], "{before} / {after}");
+        }
     }
 
     #[test]
