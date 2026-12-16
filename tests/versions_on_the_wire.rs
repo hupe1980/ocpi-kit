@@ -278,6 +278,9 @@ async fn a_push_to_a_2_2_1_peer_is_written_in_2_2_1() {
     let peer = peer_at(&server.base, VersionNumber::V2_2_1);
 
     let mut location = sample::location("LOC2").expect("valid sample");
+    // A pushed object is owned by the pusher: the body's owner must match the URL's.
+    location.country_code = test_msp().country_code;
+    location.party_id = test_msp().party_id;
     location.help_phone = Some("+3299999999".parse().expect("a valid phone"));
     client
         .peer(&peer, test_msp())

@@ -158,13 +158,13 @@ const ERRATA: &[Erratum] = &[
     },
     Erratum {
         id: "E04",
-        title: "the payments branch's own ModuleID table does not list `payments`",
-        release: "ocpi-2.3.0-payments",
+        title: "edition 2's ModuleID table does not list `payments`, though edition 2 defines the module",
+        release: "ocpi-2.3.0",
         file: "version_information_endpoint.asciidoc",
         present: &[r"ModuleID _OpenEnum_"],
         absent: &[r"\|<<mod_payments"],
         consequence: "`ModuleId::Payments` exists and documents the omission",
-        state: State::Adopted,
+        state: State::FixedUpstream { branch: "2.3.0/release/payments", commit: "5a961c25a9" },
     },
     Erratum {
         id: "E05",
@@ -191,7 +191,7 @@ const ERRATA: &[Erratum] = &[
         id: "E07",
         title: "Payments declares one module identifier and addresses its two interfaces through \
                 two endpoint URL variables",
-        release: "ocpi-2.3.0-payments",
+        release: "ocpi-2.3.0",
         file: "mod_payments.asciidoc",
         present: &[
             r"Module Identifier: `payments`",
@@ -201,18 +201,53 @@ const ERRATA: &[Erratum] = &[
         absent: &[],
         consequence: "`SenderEndpoint::payments_terminals` derives both from the one discovered \
                       endpoint, and tolerates a peer that advertised a sub-path directly",
-        state: State::Adopted,
+        state: State::FixedUpstream { branch: "2.3.0/release/payments", commit: "5a961c25a9" },
     },
     Erratum {
         id: "E08",
         title: "the Payments terminal activation body is a Terminal whose `terminal_id` is optional",
-        release: "ocpi-2.3.0-payments",
+        release: "ocpi-2.3.0",
         file: "mod_payments.asciidoc",
         present: &[r"terminal_id is optional"],
         absent: &[],
         consequence: "the body is typed `Patch<Terminal>` — an object with fields left out — and \
                       is deliberately not treated as a merge patch",
-        state: State::Adopted,
+        state: State::FixedUpstream { branch: "2.3.0/release/payments", commit: "5a961c25a9" },
+    },
+    Erratum {
+        id: "E24",
+        title: "edition 2's Financial Advice Confirmation examples write `total_costs` in the 2.2.1 \
+                Price shape (`excl_vat`/`incl_vat`), though the field is the 2.3.0 Price",
+        release: "ocpi-2.3.0",
+        file: "examples/payment_financial_advice_confirmation_example_success.json",
+        present: &[r#""excl_vat""#, r#""incl_vat""#],
+        absent: &[r#""before_taxes""#],
+        consequence: "the examples are recorded as specification errata in the fixture test; the \
+                      payments branch writes them as a 2.3.0 Price, which is what this crate decodes",
+        state: State::FixedUpstream { branch: "2.3.0/release/payments", commit: "5a961c25a9" },
+    },
+    Erratum {
+        id: "E25",
+        title: "edition 2's minimal Terminal example omits `last_updated`, which the Terminal \
+                object requires",
+        release: "ocpi-2.3.0",
+        file: "examples/payment_terminal_create_minimal.json",
+        present: &[r#""terminal_id""#],
+        absent: &[r#""last_updated""#],
+        consequence: "the example is recorded as a specification erratum in the fixture test; \
+                      `Validate` reports the missing field",
+        state: State::FixedUpstream { branch: "2.3.0/release/payments", commit: "5a961c25a9" },
+    },
+    Erratum {
+        id: "E26",
+        title: "an Invoice Reconciliation Record lists CDR ids as CiString(36), but a Credit CDR's \
+                id may be 39 characters",
+        release: "ocpi-2.3.0",
+        file: "mod_invoice_reconciliation.asciidoc",
+        present: &[r"\| cdrs\s+\|\s*<<types\.asciidoc#types_cistring_type,CiString>>\(36\)"],
+        absent: &[],
+        consequence: "a longer id decodes and reconciles; `Validate` reports the length",
+        state: State::Open,
     },
     Erratum {
         id: "E09",
@@ -325,13 +360,14 @@ const ERRATA: &[Erratum] = &[
     },
     Erratum {
         id: "E18",
-        title: "`Tariff.preauthorize_amount` belongs to the payments release branch, not to core",
-        release: "ocpi-2.3.0-payments",
+        title: "the bookings branch's Tariff table lacks `preauthorize_amount`, which edition 2's \
+                core defines",
+        release: "ocpi-2.3.0-bookings",
         file: "mod_tariffs.asciidoc",
-        present: &[r"preauthorize_amount"],
-        absent: &[],
-        consequence: "the field is behind the `payments` feature and declared branch-only in the \
-                      census; it was part of core until upstream moved the module out in July 2026",
+        present: &[r"==== _Tariff_ Object"],
+        absent: &[r"preauthorize_amount"],
+        consequence: "the field is core 2.3.0 and declared release-only in the census, so the \
+                      bookings comparison does not read it as a stray",
         state: State::Open,
     },
     Erratum {
@@ -507,17 +543,18 @@ fn upstream_news(root: &Path) -> Result<Vec<String>, Failure> {
         }
         let errata: Vec<&Erratum> =
             ERRATA.iter().filter(|e| e.release == release.name && e.state != State::Adopted).collect();
-        let refs = std::iter::once((release.branch.as_str(), true))
-            .chain(release.watch.iter().map(|w| (w.as_str(), false)));
-        for (branch, is_head) in refs {
-            if git(&dir, &["fetch", "--quiet", "origin", branch]).is_err() {
+        let pinned = release.git_ref.refspec();
+        let refs = std::iter::once((release.git_ref.name(), pinned.as_str(), true))
+            .chain(release.watch.iter().map(|w| (w.as_str(), w.as_str(), false)));
+        for (branch, refspec, is_head) in refs {
+            if git(&dir, &["fetch", "--quiet", "origin", refspec]).is_err() {
                 news.push(format!(
                     "{}: could not fetch {branch} (deleted or merged upstream?)",
                     release.name
                 ));
                 continue;
             }
-            let commit = capture(&dir, &["rev-parse", "FETCH_HEAD"])?.trim().to_owned();
+            let commit = crate::spec_sync::fetched_commit(&dir)?;
             println!("[upstream] {} — {branch} @ {}", release.name, short(&commit));
             for erratum in &errata {
                 // A file that does not exist on the branch cannot show the erratum.

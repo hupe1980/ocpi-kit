@@ -82,6 +82,10 @@ jobs:
       # Every public configuration field must be read somewhere, not merely assigned. A setting
       # that does nothing is a promise the crate does not keep.
       - run: cargo run -p xtask -- dead-config
+      # The `wire` fuzz target decodes a generated list of every object in the model. A new
+      # object that is not in the list would decode a peer's bytes in production and never be
+      # fuzzed, so a stale list fails here rather than going unnoticed.
+      - run: cargo run -p xtask -- fuzz-targets --check
       # The specification is not vendored — OCPI is CC BY-ND 4.0 — so CI fetches exactly the
       # commits `spec-sources.toml` pins and verifies every file against `spec-sources.lock`
       # before reading a word of it. Until this existed the three censuses below were skipped on
@@ -140,7 +144,7 @@ jobs:
       - run: cargo hack check --each-feature --no-dev-deps
       - run: |
           cargo hack check --feature-powerset --depth 2 --no-dev-deps \
-            --include-features v2_1_1,v2_2_1,v2_3_0,bookings,payments,transport,client,server,hub,convert,tariffs,testkit,schema
+            --include-features v2_1_1,v2_2_1,v2_3_0,bookings,transport,client,server,hub,convert,tariffs,testkit,schema
 
   docs:
     name: rustdoc
@@ -158,9 +162,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check bans licenses sources advisories
+      # The prebuilt binary, not the Docker-based action: that one pulls an image from Docker Hub
+      # on every run, and a rate limit there failed the job with nothing wrong in the code.
+      - uses: taiki-e/install-action@cargo-deny
+      - run: cargo deny check bans licenses sources advisories
+      # The fuzz workspace has its own lock, parsed from the same hostile bytes: a vulnerable
+      # dependency there is one the nightly run builds and exercises.
+      - run: cargo deny --manifest-path fuzz/Cargo.toml check advisories
 
   package:
     name: cargo package

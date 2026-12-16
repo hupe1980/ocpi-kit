@@ -41,13 +41,14 @@ jobs:
         run: cargo run -p xtask -- fuzz-corpus
       # A coverage-guided fuzzer that starts from its seeds every night re-finds the same shallow
       # inputs every night. The corpus is restored from the previous run and saved after it, so
-      # each night starts where the last one stopped.
+      # each night starts where the last one stopped. `v2`: a `wire` input starts with a byte that
+      # selects the object, so a corpus from before that would seed the wrong decoders.
       - name: restore the corpus
         uses: actions/cache@v4
         with:
           path: fuzz/corpus/${{ matrix.target }}
-          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
-          restore-keys: fuzz-corpus-${{ matrix.target }}-
+          key: fuzz-corpus-v2-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-v2-${{ matrix.target }}-
       - name: fuzz
         working-directory: fuzz
         run: |

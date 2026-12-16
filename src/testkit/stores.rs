@@ -98,13 +98,23 @@ impl<T: Stored> InMemoryStore<T> {
     /// *"should also contain any filters present in the original request"*.
     #[must_use]
     pub fn page(&self, query: &PageQuery, base: &Url) -> Page<T> {
+        self.page_where(query, base, |_| true)
+    }
+
+    /// One page of the objects `keep` admits, so a handler can scope a listing to its requester.
+    ///
+    /// `X-Total-Count` counts only the admitted objects: a partner is never told how many objects
+    /// it may not see.
+    #[must_use]
+    pub fn page_where(&self, query: &PageQuery, base: &Url, keep: impl Fn(&T) -> bool) -> Page<T> {
         let matching: Vec<T> = self
             .all()
             .into_iter()
             .filter(|item| {
                 let updated = item.last_updated();
                 // "date_from is inclusive and date_to exclusive"
-                query.date_from.is_none_or(|from| updated >= from)
+                keep(item)
+                    && query.date_from.is_none_or(|from| updated >= from)
                     && query.date_to.is_none_or(|to| updated < to)
             })
             .collect();
@@ -159,6 +169,22 @@ impl Stored for crate::v2_3_0::tokens::Token {
     }
 }
 
+/// Records are keyed by owner and id: two parties may each issue a record called `1`.
+impl Stored for crate::v2_3_0::invoice_reconciliation::InvoiceReconciliationRecord {
+    fn key(&self) -> String {
+        record_key(&self.owner_party(), self.id.as_str())
+    }
+    fn last_updated(&self) -> DateTime {
+        self.last_updated
+    }
+}
+
+/// The key an [`InMemoryInvoiceReconciliation`] store files a record under.
+#[must_use]
+pub fn record_key(owner: &crate::types::PartyRef, id: &str) -> String {
+    format!("{}/{}/{id}", owner.country_code, owner.party_id)
+}
+
 /// An in-memory store of Locations.
 pub type InMemoryLocations = InMemoryStore<crate::v2_3_0::locations::Location>;
 /// An in-memory store of Sessions.
@@ -169,6 +195,10 @@ pub type InMemoryCdrs = InMemoryStore<crate::v2_3_0::cdrs::Cdr>;
 pub type InMemoryTariffs = InMemoryStore<crate::v2_3_0::tariffs::Tariff>;
 /// An in-memory store of Tokens, keyed by `uid`.
 pub type InMemoryTokens = InMemoryStore<crate::v2_3_0::tokens::Token>;
+/// An in-memory store of Invoice Reconciliation Records, keyed by owner and id
+/// (see [`record_key`]).
+pub type InMemoryInvoiceReconciliation =
+    InMemoryStore<crate::v2_3_0::invoice_reconciliation::InvoiceReconciliationRecord>;
 
 #[cfg(test)]
 mod tests {

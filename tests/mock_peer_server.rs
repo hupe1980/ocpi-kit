@@ -6,7 +6,7 @@
 //! must find nothing, and every typed client call must round-trip against it.
 //!
 //! It is also the widest end-to-end path in the suite. `tests/end_to_end.rs` mounts two modules
-//! by hand; this mounts all five object modules on both interfaces at once, which is the
+//! by hand; this mounts all six object modules on both interfaces at once, which is the
 //! arrangement where the Sender and Receiver URL shapes actually collide.
 
 #![cfg(all(feature = "client", feature = "server", feature = "testkit"))]
@@ -56,9 +56,14 @@ fn peer_at(base: &Url, version: VersionNumber) -> Peer {
         .versions_url(base.join("versions"))
         .endpoint(ModuleId::Credentials, InterfaceRole::Sender, base.join("credentials"))
         .role(test_cpo(), Role::Cpo);
-    for module in
-        [ModuleId::Locations, ModuleId::Sessions, ModuleId::Cdrs, ModuleId::Tariffs, ModuleId::Tokens]
-    {
+    for module in [
+        ModuleId::Locations,
+        ModuleId::Sessions,
+        ModuleId::Cdrs,
+        ModuleId::Tariffs,
+        ModuleId::Tokens,
+        ModuleId::InvoiceReconciliation,
+    ] {
         builder = builder
             .endpoint(module.clone(), InterfaceRole::Sender, base.join(module.as_str()))
             .endpoint(module.clone(), InterfaceRole::Receiver, base.join("receiver").join(module.as_str()));
@@ -82,6 +87,13 @@ async fn the_reference_peer_passes_this_crates_own_conformance_run() {
             .unwrap_or_else(|| panic!("{id} never ran against any module:\n{report}"));
         assert_eq!(check.outcome, Outcome::Pass, "{id}: {}", check.detail);
     }
+    // The records the peer issued are pulled and validated like any other object.
+    assert!(
+        report.checks.iter().any(|c| c.id == "module.objects"
+            && c.title.starts_with("invoicereconciliation")
+            && c.outcome == Outcome::Pass),
+        "Invoice Reconciliation was not pulled:\n{report}"
+    );
 }
 
 #[tokio::test]
@@ -189,4 +201,274 @@ async fn the_reference_peer_serves_2_2_1_from_the_same_handlers() {
         .await
         .expect("an envelope");
     assert!(body["data"][0].get("tax_included").is_none(), "{body}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writes a partner makes, and the ones the router must refuse before a handler sees them
+// ---------------------------------------------------------------------------------------------
+
+/// A raw request with the partner's token, for the shapes the typed client will not produce.
+async fn raw(method: reqwest::Method, url: &Url, body: &serde_json::Value) -> serde_json::Value {
+    reqwest::Client::new()
+        .request(method, url.as_str())
+        .header("Authorization", test_token("c").to_header_value())
+        .json(body)
+        .send()
+        .await
+        .expect("the mock answers")
+        .json()
+        .await
+        .expect("an envelope")
+}
+
+/// The JSON pointer a `2001` refusal names: `cannot decode /id: …` gives `/id`.
+fn pointer_of(answer: &serde_json::Value) -> String {
+    let message = answer["status_message"].as_str().unwrap_or_default();
+    message.strip_prefix("cannot decode ").unwrap_or(message).split(':').next().unwrap_or_default().to_owned()
+}
+
+/// A sample object re-owned by the partner the mock's token speaks for.
+fn owned_by_partner(mut value: serde_json::Value) -> serde_json::Value {
+    value["country_code"] = "DE".into();
+    value["party_id"] = "ABC".into();
+    value
+}
+
+#[tokio::test]
+async fn a_tariff_pushed_by_a_partner_can_be_deleted_by_its_client() {
+    // The DELETE used to be mounted at a path this crate's own client never calls.
+    let server = start(VersionNumber::V2_3_0, 0).await;
+    let c = client();
+    let peer = peer_at(&server.base, VersionNumber::V2_3_0);
+    let me = test_msp();
+
+    let mut tariff = sample::tariff("T-PUSH", "0.30").expect("valid sample");
+    tariff.country_code = me.country_code.clone();
+    tariff.party_id = me.party_id.clone();
+    let tariffs = c.peer(&peer, me.clone()).tariffs_receiver();
+    tariffs.put_tariff(&me, &tariff).await.expect("a partner may write under its own party");
+    assert_eq!(server.peer.tariffs.len(), 2);
+
+    tariffs.delete_tariff(&me, "T-PUSH").await.expect("the DELETE reaches the handler");
+    assert_eq!(server.peer.tariffs.len(), 1, "only the seeded tariff is left");
+    tariffs.delete_tariff(&me, "T-PUSH").await.expect_err("a second DELETE finds nothing");
+}
+
+#[tokio::test]
+async fn a_put_whose_body_names_another_object_than_its_path_is_a_2001() {
+    let server = start(VersionNumber::V2_3_0, 0).await;
+    let receiver = server.base.join("receiver");
+    let tariff =
+        owned_by_partner(serde_json::to_value(sample::tariff("T9", "0.30").expect("valid")).expect("json"));
+
+    // A Tariff whose body id differs from the path id.
+    let mut other = tariff.clone();
+    other["id"] = "T8".into();
+    let answer = raw(reqwest::Method::PUT, &receiver.join("tariffs/DE/ABC/T9"), &other).await;
+    assert_eq!(answer["status_code"], 2001, "{answer}");
+    assert_eq!(pointer_of(&answer), "/id", "the refusal names the field: {answer}");
+
+    // A Token whose body owner differs from the path owner, though the path owner is ours.
+    let token = serde_json::to_value(sample::token("TOK9").expect("valid")).expect("json");
+    let answer = raw(reqwest::Method::PUT, &receiver.join("tokens/DE/ABC/TOK9"), &token).await;
+    assert_eq!(answer["status_code"], 2001, "a body owned by NL/TNM under a DE/ABC path: {answer}");
+    // The sample Token is DE/TNM, so the owner differs in `party_id`.
+    assert_eq!(pointer_of(&answer), "/party_id", "the refusal names the field: {answer}");
+    assert!(server.peer.tariffs.get("T8").is_none() && server.peer.tokens.get("TOK9").is_none());
+
+    // Identifiers are case-insensitive, so a difference in case alone is the same object.
+    let answer = raw(reqwest::Method::PUT, &receiver.join("tariffs/de/abc/t9"), &tariff).await;
+    assert_eq!(answer["status_code"], 1000, "{answer}");
+    assert!(server.peer.tariffs.get("T9").is_some());
+}
+
+#[tokio::test]
+async fn evse_and_connector_updates_reach_the_handler() {
+    let server = start(VersionNumber::V2_3_0, 0).await;
+    let c = client();
+    let peer = peer_at(&server.base, VersionNumber::V2_3_0);
+    let me = test_msp();
+    let locations = c.peer(&peer, me.clone()).locations_receiver();
+
+    let connector = sample::connector("2").expect("valid sample");
+    locations.put_connector(&me, "LOC1", "3256", &connector).await.expect("a connector PUT is routed");
+    let stored = server.peer.locations.get("LOC1").expect("seeded");
+    assert!(stored.evse("3256").and_then(|e| e.connector("2")).is_some());
+
+    // The everyday message of the Locations module: an EVSE changes status.
+    let status: Patch<ocpi_kit::v2_3_0::locations::Evse> = Patch::from_value(serde_json::json!({
+        "status": "CHARGING",
+        "last_updated": "2024-06-01T00:00:00Z",
+    }));
+    locations.patch(&me, "LOC1", Some("3256"), None, &status).await.expect("an EVSE PATCH is routed");
+    let stored = server.peer.locations.get("LOC1").expect("seeded");
+    assert_eq!(
+        stored.evse("3256").map(|e| e.status.clone()),
+        Some(ocpi_kit::v2_3_0::locations::Status::Charging)
+    );
+
+    let power: Patch<ocpi_kit::v2_3_0::locations::Connector> = Patch::from_value(serde_json::json!({
+        "max_electric_power": 11000,
+        "last_updated": "2024-06-01T00:00:00Z",
+    }));
+    locations.patch(&me, "LOC1", Some("3256"), Some("2"), &power).await.expect("a connector PATCH is routed");
+    let stored = server.peer.locations.get("LOC1").expect("seeded");
+    assert_eq!(
+        stored.evse("3256").and_then(|e| e.connector("2")).and_then(|c| c.max_electric_power),
+        Some(11000)
+    );
+}
+
+#[tokio::test]
+async fn invoice_reconciliation_round_trips_all_five_operations() {
+    let server = start(VersionNumber::V2_3_0, 0).await;
+    let c = client();
+    let peer = peer_at(&server.base, VersionNumber::V2_3_0);
+    let me = test_msp();
+    let records = c.peer(&peer, me.clone()).invoice_reconciliation_receiver();
+
+    let mut record =
+        sample::invoice_reconciliation_record("IR-P1", "INV-77", &["CDR1", "CDR2"]).expect("valid");
+    record.country_code = me.country_code.clone();
+    record.party_id = me.party_id.clone();
+
+    records.post_record(&record).await.expect("POST creates");
+    let fetched = records.record(&me, "IR-P1").await.expect("GET finds it");
+    assert_eq!(fetched.cdrs.len(), 2);
+
+    record.cdrs.push("CDR3".parse().expect("valid id"));
+    records.put_record(&record).await.expect("PUT corrects it");
+    assert_eq!(records.record(&me, "ir-p1").await.expect("still there").cdrs.len(), 3);
+
+    // The Sender lists what the peer issued, never what another partner pushed to it.
+    let listed = c
+        .peer(&peer, me.clone())
+        .invoice_reconciliation()
+        .list(PageQuery::new())
+        .expect("mounted")
+        .collect_all()
+        .await
+        .expect("a page");
+    let ids: Vec<&str> = listed.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["IR1"], "only the peer's own seeded record");
+
+    records.delete_record(&me, "IR-P1").await.expect("DELETE reaches the handler");
+    records.record(&me, "IR-P1").await.expect_err("gone");
+}
+
+#[tokio::test]
+async fn a_record_posted_under_another_party_is_refused() {
+    let server = start(VersionNumber::V2_3_0, 0).await;
+    let c = client();
+    let peer = peer_at(&server.base, VersionNumber::V2_3_0);
+
+    // The POST URL names no owner, so the router must take it from the record itself.
+    let record = sample::invoice_reconciliation_record("IR-X", "INV-1", &["CDR1"]).expect("valid");
+    c.peer(&peer, test_msp())
+        .invoice_reconciliation_receiver()
+        .post_record(&record)
+        .await
+        .expect_err("NL/TNM is not this partner's party");
+    assert_eq!(server.peer.invoice_reconciliation.len(), 1, "only the seeded record");
+}
+
+#[tokio::test]
+async fn a_month_of_records_is_listed_across_pages() {
+    let server = start(VersionNumber::V2_3_0, 0).await;
+    for i in 0..119 {
+        let mut record =
+            sample::invoice_reconciliation_record(&format!("IR{}", i + 2), "INV", &["CDR1"]).expect("valid");
+        record.last_updated =
+            DateTime::from_unix_timestamp(1_705_312_800 + i64::from(i) * 60).expect("in range");
+        server.peer.invoice_reconciliation.put(record);
+    }
+    let c = client();
+    let peer = peer_at(&server.base, VersionNumber::V2_3_0);
+    let all = c
+        .peer(&peer, test_msp())
+        .invoice_reconciliation()
+        .list(PageQuery::new().with_limit(50))
+        .expect("mounted")
+        .collect_all()
+        .await
+        .expect("every page");
+    assert_eq!(all.len(), 120, "three pages of at most 50");
+}
+
+#[tokio::test]
+async fn a_record_under_a_party_the_partner_does_not_hold_never_reaches_the_handler() {
+    // The partner speaks for DE/ABC; the seeded record IR1 is owned by NL/TNM, the mock itself.
+    let server = start(VersionNumber::V2_3_0, 0).await;
+    let base = server.base.join("receiver").join("invoicereconciliation");
+    let foreign = base.join("NL/TNM/IR1");
+    let record = serde_json::to_value(
+        sample::invoice_reconciliation_record("IR1", "FORGED", &["CDR9"]).expect("valid"),
+    )
+    .expect("json");
+
+    let put = raw(reqwest::Method::PUT, &foreign, &record).await;
+    assert_ne!(put["status_code"], 1000, "a PUT under NL/TNM: {put}");
+    let get = raw(reqwest::Method::GET, &foreign, &serde_json::Value::Null).await;
+    assert_ne!(get["status_code"], 1000, "a GET under NL/TNM: {get}");
+    let delete = raw(reqwest::Method::DELETE, &foreign, &serde_json::Value::Null).await;
+    assert_ne!(delete["status_code"], 1000, "a DELETE under NL/TNM: {delete}");
+
+    let kept = server.peer.invoice_reconciliation.all();
+    assert_eq!(kept.len(), 1, "nothing was added or removed");
+    assert_eq!(kept[0].invoice_id.as_str(), "INV-2024-001", "the seeded record is untouched");
+}
+
+#[tokio::test]
+async fn each_requester_reaches_the_invoice_reconciliation_sender_as_itself() {
+    use std::sync::{Arc, Mutex};
+
+    use ocpi_kit::server::{Handled, InMemoryTokenStore, InvoiceReconciliationSender, RequestContext};
+    use ocpi_kit::testkit::{InMemoryInvoiceReconciliation, registered_peer};
+    use ocpi_kit::transport::Page;
+    use ocpi_kit::types::PartyRef;
+    use ocpi_kit::v2_3_0::credentials::PartyRole;
+    use ocpi_kit::v2_3_0::invoice_reconciliation::InvoiceReconciliationRecord;
+
+    #[derive(Clone, Default)]
+    struct Seen(Arc<Mutex<Vec<String>>>);
+    impl InvoiceReconciliationSender for Seen {
+        async fn list(
+            &self,
+            query: PageQuery,
+            context: RequestContext,
+        ) -> Handled<Page<InvoiceReconciliationRecord>> {
+            self.0.lock().expect("lock").push(context.peer.peer_id.clone());
+            let base = Url::new("http://127.0.0.1/invoicereconciliation").expect("valid");
+            Ok(InMemoryInvoiceReconciliation::new().page(&query, &base))
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("can bind");
+    let base =
+        Url::new(format!("http://127.0.0.1:{}", listener.local_addr().expect("addr").port())).expect("valid");
+    let tokens = Arc::new(InMemoryTokenStore::new());
+    let other = PartyRef::new("DE", "XYZ").expect("valid party");
+    tokens.insert(test_token("c"), registered_peer("emsp-a", vec![PartyRole::new(test_msp(), Role::Emsp)]));
+    tokens.insert(test_token("x"), registered_peer("emsp-b", vec![PartyRole::new(other, Role::Emsp)]));
+    let seen = Seen::default();
+    let app = OcpiRouter::new(VersionNumber::V2_3_0, base.clone(), tokens)
+        .invoice_reconciliation_sender(seen.clone())
+        .build();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    for token in [test_token("c"), test_token("x")] {
+        let answer: serde_json::Value = reqwest::Client::new()
+            .get(base.join("invoicereconciliation").as_str())
+            .header("Authorization", token.to_header_value())
+            .send()
+            .await
+            .expect("the router answers")
+            .json()
+            .await
+            .expect("an envelope");
+        assert_eq!(answer["status_code"], 1000, "{answer}");
+    }
+    assert_eq!(*seen.0.lock().expect("lock"), ["emsp-a", "emsp-b"], "each request carries its own peer");
 }

@@ -14,7 +14,9 @@ Most entries in the text are predicates over the pinned sources (`cargo run -p x
 re-checked on every CI run. A weekly job also checks every pinned branch's head and the unmerged
 `2.3.0/hotfix/core-editorial`, so a fix upstream arrives as a named failure, not as silence.
 Entries marked **fixed upstream** are corrected there but not yet in a pinned release; the
-workaround stands until the pin moves. See [Spec traceability](@/docs/reference/traceability.md).
+workaround stands until the pin moves. The 2.3.0 pin is *edition 2*, the text sent to
+CEN-CENELEC, and several Payments corrections landed on the payments branch after it was cut: they
+are listed here as fixed upstream, and this crate follows the corrected reading. See [Spec traceability](@/docs/reference/traceability.md).
 
 ## In the specification's own examples
 
@@ -23,7 +25,9 @@ workaround stands until the pin moves. See [Spec traceability](@/docs/reference/
 | `cdr_example.json` (2.3.0) | The Tariff embedded in `tariffs[0]` omits `tax_included`, which 2.3.0 adds as a required field (cardinality 1) of the Tariff object |
 | `location_put_example_add_evse.json` (2.2.1 **and** 2.3.0) | Uses `floor` where the EVSE field is `floor_level`, and gives `floor` and `physical_reference` as JSON numbers where the spec says `string(16)` |
 | `tariff_put_example.json` (2.2.1 and 2.3.0) | A PUT body "must specify all required fields of an object" (§transport_and_format_put), but this one omits `last_updated` |
-| `payment_financial_advice_confirmation_example_failure.json` (payments branch) | Omits `eft_data`, which the object's own table makes required (`+`) |
+| `payment_financial_advice_confirmation_example_failure.json` (2.3.0) | Omits `eft_data`, which the object's own table makes required (`+`) |
+| `payment_financial_advice_confirmation_create.json`, `…_example_success.json`, `…_example_failure.json` (2.3.0) | Write `total_costs` in the 2.2.1 Price shape, `excl_vat`/`incl_vat`, where the field is a 2.3.0 Price (`before_taxes`/`taxes`). **Fixed upstream** on the payments branch, after edition 2 was cut |
+| `payment_terminal_create_minimal.json` (2.3.0) | Omits `last_updated`, which the Terminal object requires. **Fixed upstream** on the payments branch |
 | `cdr_example.json` (2.3.0) | `cdr_location.coordinates` has latitude and longitude transposed (3.73 N, 51.05 E for an address in Ghent). **Fixed upstream** |
 | `cdrs_example_of_a_cdr.json` (2.1.1) | The embedded Tariff writes `price` as the JSON *string* `"2.00"` where §types_number_type requires a number. Recorded as `Tolerated`: this crate parses it exactly and emits it unquoted |
 | `location_example.json`, `location_example_parking_garage_opening_hours.json` (bookings branch) | Give `EVSE.parking` as a list of bare id strings, although the branch's *own* property table defines it as `EVSEParking*`, identically to core 2.3.0 |
@@ -40,6 +44,10 @@ workaround stands until the pin moves. See [Spec traceability](@/docs/reference/
 | `mod_bookings` | The module identifier is literally `Booking`, where every other id is a lowercase plural; the receiver-interface tables link to `mod_locations` anchors | `ModuleId::Booking` matches `bookings` case-insensitively, as a documented interop accommodation |
 | `mod_locations`, `GeoLocation` (2.2.1 and 2.3.0) | The coordinate regexes admit one character more than the field lengths: `-179.1234567` matches the longitude pattern but exceeds `string(11)` | The constructors enforce both; `GeoLocation::from_decimal` writes six decimals where seven would not fit |
 | Core's `ModuleID` table | Does not list `invoicereconciliation`, although core defines the module. **Fixed upstream** | `ModuleId::InvoiceReconciliation` is a known module |
+| Edition 2's `ModuleID` table | Does not list `payments`, although edition 2 defines the module. **Fixed upstream** on the payments branch | `ModuleId::Payments` is a known module |
+| `mod_payments` endpoint structures (2.3.0) | One module identifier, `payments`, but the URLs are written with two variables, `{payments_terminals_endpoint_url}` and `{payments_financial_advice_confirmation_endpoint_url}`, that no version-details document can carry. **Fixed upstream** on the payments branch | Both collections are derived from the one discovered `payments` URL, as `…/terminals` and `…/financial-advice-confirmations`; a peer that advertised a collection URL directly is tolerated |
+| `mod_payments`, terminal activation | The activation body is a Terminal whose `terminal_id` is optional — an exception stated only in a NOTE, although the Terminal table makes the field required. **Fixed upstream** on the payments branch | The body is typed as a Terminal with fields left out, and deliberately not treated as a merge patch |
+| `mod_invoice_reconciliation`, `cdrs` | Lists CDR ids as `CiString(36)`, but a Credit CDR's id may be longer: the credit is commonly the original id plus a suffix, and a CDR id is itself `CiString(39)` | A longer id decodes and reconciles; `Validate` reports the length |
 | `transport_and_format`, the `Authorization` examples | Both base64-encode a trailing newline (`…NGQyCg==` is the UUID plus `\n`). A peer that copies one registers a token nobody else will match. **Fixed upstream** | Not accommodated: a token is what it is. The likeliest cause of a first registration failing |
 | `mod_tariffs`, Complex Tariff example | The Saturday breakdown prices 114 minutes at the row's € 1.25/h as € 2.28 (that is € 1.20/h), so both totals are wrong: € 12.28 / € 13.861 instead of € 12.375 / € 13.975. **Fixed upstream** | The engine follows the rules, not the arithmetic; the worked-example test asserts the corrected figures |
 | 2.3.0 `credentials` examples | No example shows `hub_party_id`, although the text mandates it for routing platforms | This crate's fixtures add one, marked non-spec |

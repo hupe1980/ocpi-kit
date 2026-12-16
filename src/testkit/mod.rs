@@ -27,7 +27,10 @@ pub mod stores;
 #[cfg(feature = "server")]
 #[cfg_attr(docsrs, doc(cfg(feature = "server")))]
 pub use peer::{MockPeer, MockPeerStores};
-pub use stores::{InMemoryCdrs, InMemoryLocations, InMemorySessions, InMemoryTariffs, InMemoryTokens};
+pub use stores::{
+    InMemoryCdrs, InMemoryInvoiceReconciliation, InMemoryLocations, InMemorySessions, InMemoryTariffs,
+    InMemoryTokens,
+};
 
 #[cfg(feature = "server")]
 use crate::VersionNumber;

@@ -26,15 +26,14 @@ under **CC BY-ND 4.0**, so this repository does not redistribute it — it *pins
 
 ```console
 $ cargo run -p xtask -- spec-sync --fetch
-ocpi-2.3.0 <- 2.3.0/release/core @ 3979887793
-ocpi-2.3.0-payments <- 2.3.0/release/payments @ 774e23a925
+ocpi-2.3.0 <- tag 2.3.0-ed2 @ f7f053ae79
 ocpi-2.3.0-bookings <- 2.3.0/release/bookings @ 6ad981f428
 ocpi-2.2.1 <- release-2.2.1-bugfixes @ ca8c04c5c8
 ocpi-2.1.1 <- release-2.1.1-bugfixes @ 28ea45329a
 ```
 
-`spec-sources.toml` names each release, its branch and its commit; `spec-sources.lock` records a
-SHA-256 for each of the 479 files the censuses read. `--check` verifies the checkout against the
+`spec-sources.toml` names each release, the branch or tag it comes from, and its commit;
+`spec-sources.lock` records a SHA-256 for each of the 392 files the censuses read. `--check` verifies the checkout against the
 lock and names every file that was added, removed or changed; `--update` re-records it, so a
 specification change arrives as a reviewable diff.
 
@@ -42,12 +41,18 @@ specification change arrives as a reviewable diff.
 between 2.3.0 core and a release branch under an unchanged version number. `spec-sync --latest`
 runs weekly and fails when a pinned branch moves.
 
+**Why a tag for 2.3.0.** OCPI 2.3.0 *edition 2* (tag `2.3.0-ed2`, 23 November 2026) is the text
+sent to CEN-CENELEC: core with the Payments module merged in. Pinning the tag rather than a branch
+pins exactly that text. The core and payments release branches, and the editorial hotfix branch,
+are *watched*: a correction made there after the edition was cut — and several Payments
+corrections were — shows up in the weekly `errata --upstream` run as a named finding.
+
 ### `spec-coverage`
 
 ```console
 $ cargo run -p xtask -- spec-coverage
 === OCPI 2.3.0 ===
-58 object(s) match the specification's property tables exactly
+60 object(s) match the specification's property tables exactly
 
 === OCPI 2.2.1 ===
 53 object(s) match the specification's property tables exactly
@@ -57,19 +62,15 @@ $ cargo run -p xtask -- spec-coverage
 
 === OCPI 2.3.0 bookings branch ===
 70 object(s) match the specification's property tables exactly
-
-=== OCPI 2.3.0 payments branch ===
-60 object(s) match the specification's property tables exactly
 ```
 
 It parses the property tables out of the AsciiDoc and the field names out of the Rust source, per
 release, and reports anything missing, extra or renamed. `--check` makes a difference fail the
 build; `--list` prints the matrix.
 
-The two extension branches carry the whole 2.3.0 core plus their own module, and this crate models
-them in the same `v2_3_0` module behind a feature flag. Comparing them separately covers the
-Booking and Payments objects and re-checks each branch's copy of the core tables against the core
-release.
+The bookings branch carries the whole 2.3.0 core plus its own module, and this crate models it in
+the same `v2_3_0` module behind the `bookings` feature. Comparing it separately covers the Booking
+objects and re-checks the branch's copy of the core tables against edition 2.
 
 A field one release adds to an object another release also defines is declared in a
 `BRANCH_ONLY_FIELDS` table, so a typo stays distinguishable from a deliberate cross-release
@@ -80,7 +81,7 @@ addition.
 ```console
 $ cargo run -p xtask -- enum-coverage
 === OCPI 2.3.0 enums ===
-33 enum(s) match the specification's value tables exactly
+35 enum(s) match the specification's value tables exactly
 …
 Every enum the specification defines has exactly the values it lists.
 ```

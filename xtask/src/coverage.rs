@@ -24,12 +24,11 @@ const SOURCES: &[(&str, &str, &str)] = &[
     ("ocpi-2.3.0", "v2_3_0", "2.3.0"),
     ("ocpi-2.2.1", "v2_2_1", "2.2.1"),
     ("ocpi-2.1.1", "v2_1_1", "2.1.1"),
-    // The extension branches carry the whole 2.3.0 core plus their own module, and this crate
-    // models them in the same `v2_3_0` module behind a feature. Comparing them separately covers
-    // the Bookings and Payments objects *and* re-checks that each branch's copy of the core
-    // tables still agrees with the core release.
+    // The bookings branch carries a copy of 2.3.0 core plus its own module, and this crate models
+    // it in the same `v2_3_0` module behind a feature. Comparing it separately covers the Bookings
+    // objects *and* re-checks that the branch's copy of the core tables still agrees with core.
+    // Payments needs no row of its own: edition 2 merged it into core.
     ("ocpi-2.3.0-bookings", "v2_3_0", "2.3.0 bookings branch"),
-    ("ocpi-2.3.0-payments", "v2_3_0", "2.3.0 payments branch"),
 ];
 
 /// Object names the crate deliberately does not model, with the reason.
@@ -50,9 +49,9 @@ const BRANCH_ONLY_FIELDS: &[(&str, &str, &str)] = &[
     // Added by the `bookings` branch to objects the core release also defines.
     ("2.3.0 bookings branch", "CDR", "booking_id"),
     ("2.3.0 bookings branch", "TariffRestrictions", "booking"),
-    // Added by the `payments` branch to a core object: the amount a Payment Terminal Provider
-    // preauthorizes is a Payments concept, and lives with the module rather than in core.
-    ("2.3.0 payments branch", "Tariff", "preauthorize_amount"),
+    // Core since edition 2, which merged Payments in. The bookings branch forked before it existed,
+    // so its copy of the Tariff table lacks it.
+    ("2.3.0", "Tariff", "preauthorize_amount"),
 ];
 
 /// Compares the crate with the specification and prints a report.

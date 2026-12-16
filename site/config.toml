@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/ocpi-kit"
 title = "ocpi-kit"
-description = "A Rust toolkit for OCPI (Open Charge Point Interface): spec-exact wire models for OCPI 2.3.0, 2.2.1 and 2.1.1, transport, async client, axum server, roaming hub, and an auditable tariff engine."
+description = "A Rust toolkit for OCPI (Open Charge Point Interface): spec-exact wire models for OCPI 2.3.0 edition 2, 2.2.1 and 2.1.1, async client, axum server, roaming hub, invoice reconciliation and an auditable tariff engine."
 default_language = "en"
 
 compile_sass = true
@@ -36,4 +36,4 @@ api_docs = "https://docs.rs/ocpi-kit"
 author = "hupe1980"
 # Shown in the tab bar of the hero code sample and in social cards.
 tagline = "OCPI for Rust, without the rounding errors"
-keywords = "OCPI, Open Charge Point Interface, Rust, EV roaming, EV charging, CPO, eMSP, roaming hub, OCPI 2.3.0, OCPI 2.2.1, OCPI 2.1.1, charge point, e-mobility, tariff engine"
+keywords = "OCPI, Open Charge Point Interface, Rust, EV roaming, EV charging, CPO, eMSP, roaming hub, OCPI 2.3.0, OCPI 2.3.0 edition 2, OCPI 2.2.1, OCPI 2.1.1, OCPI Payments, OCPI invoice reconciliation, CDR, charge point, e-mobility, tariff engine"

@@ -66,13 +66,9 @@ pub struct Tariff {
     /// The amount a Payment Terminal Provider should preauthorize for a Session with this
     /// Tariff.
     ///
-    /// Defined by the OCPI 2.3.0 **`payments` release branch**, together with the module it is
-    /// about, so it lives behind the `payments` feature — the same shape as the `bookings`
-    /// branch's additions to core objects.
+    /// Core since edition 2, which merged the Payments module this field serves into 2.3.0.
     ///
-    /// Spec: 2.3.0 payments branch §mod_tariffs_preauthorize_amount_field
-    #[cfg(feature = "payments")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "payments")))]
+    /// Spec: 2.3.0 §mod_tariffs_preauthorize_amount_field
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preauthorize_amount: Option<Number>,
     /// The Tariff Elements. Cardinality `+`.
@@ -136,7 +132,6 @@ impl Validate for Tariff {
             tariff_alt_url, min_price, max_price, elements, tax_included, start_date_time,
             end_date_time, energy_mix, last_updated,
         );
-        #[cfg(feature = "payments")]
         validate_fields!(self, v, preauthorize_amount);
         if self.elements.is_empty() {
             v.report_at(

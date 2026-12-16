@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::{Path, Query, State};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post, put};
 
 use crate::transport::{OcpiError, Page, PageMeta, Quirks};
 use crate::types::{PartyRef, Url};
@@ -18,11 +18,10 @@ use super::extract::{
 };
 use super::traits::{
     CdrsReceiver, CdrsSender, ChargingProfilesReceiver, ChargingProfilesSender, CommandsReceiver,
-    CommandsSender, CredentialsHandler, HubClientInfoReceiver, HubClientInfoSender, LocationsReceiver,
-    LocationsSender, SessionsReceiver, SessionsSender, TariffsReceiver, TariffsSender, TokensReceiver,
-    TokensSender,
+    CommandsSender, CredentialsHandler, HubClientInfoReceiver, HubClientInfoSender,
+    InvoiceReconciliationReceiver, InvoiceReconciliationSender, LocationsReceiver, LocationsSender,
+    SessionsReceiver, SessionsSender, TariffsReceiver, TariffsSender, TokensReceiver, TokensSender,
 };
-#[cfg(feature = "payments")]
 use super::traits::{PaymentsReceiver, PaymentsSender};
 
 /// How the server behaves.
@@ -445,7 +444,8 @@ impl OcpiRouter {
         self
     }
 
-    /// Mounts the Locations Receiver interface: the client-owned-object `GET`, `PUT` and `PATCH`.
+    /// Mounts the Locations Receiver interface: `GET`, `PUT` and `PATCH` of a Location, and `PUT`
+    /// and `PATCH` of an EVSE or a Connector inside one.
     #[must_use]
     pub fn locations_receiver<H: LocationsReceiver>(mut self, handler: H) -> Self {
         let prefix = self.receiver_prefix();
@@ -456,6 +456,9 @@ impl OcpiRouter {
         let get_one = Arc::clone(&handler);
         let put_location = Arc::clone(&handler);
         let put_evse = Arc::clone(&handler);
+        let put_connector = Arc::clone(&handler);
+        let patch_evse = Arc::clone(&handler);
+        let patch_connector = Arc::clone(&handler);
         let patch_any = handler;
 
         self.router = self
@@ -508,18 +511,15 @@ impl OcpiRouter {
                             &party_id,
                         )?;
                         let ids = context.ids.clone();
-                        // "server implementations are advised to return 2001 when the {object-id}
-                        //  in the URL is different from the id in the object being pushed"
-                        if !location.id.eq_ignore_case(&location_id) {
-                            return Err(OcpiErrorResponse::new(OcpiError::Decode {
-                                path: "/id".to_owned(),
-                                message: format!(
-                                    "the object id {:?} does not match the {location_id:?} in the URL",
-                                    location.id.as_str()
-                                ),
-                            })
-                            .with_ids(ids));
-                        }
+                        pushed_matches_path(
+                            (&country_code, &party_id, &location_id),
+                            (
+                                location.country_code.as_str(),
+                                location.party_id.as_str(),
+                                location.id.as_str(),
+                            ),
+                        )
+                        .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids.clone()))?;
                         put_location
                             .put_location(owner, location, context)
                             .await
@@ -568,7 +568,7 @@ impl OcpiRouter {
                     async move |auth: Auth,
                                 ids: Ids,
                                 routing: Routing,
-                                Path((country_code, party_id, location_id, _evse_uid)): Path<(
+                                Path((country_code, party_id, location_id, evse_uid)): Path<(
                         String,
                         String,
                         String,
@@ -585,6 +585,8 @@ impl OcpiRouter {
                             &party_id,
                         )?;
                         let ids = context.ids.clone();
+                        sub_object_matches_path("uid", &evse_uid, evse.uid.as_str())
+                            .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids.clone()))?;
                         put_evse
                             .put_evse(owner, location_id, evse, context)
                             .await
@@ -593,6 +595,96 @@ impl OcpiRouter {
                                     .with_http_status(status_of(created))
                                     .with_ids(ids.clone())
                             })
+                            .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids))
+                    },
+                )
+                .patch(
+                    async move |auth: Auth,
+                                ids: Ids,
+                                routing: Routing,
+                                Path((country_code, party_id, location_id, evse_uid)): Path<(
+                        String,
+                        String,
+                        String,
+                        String,
+                    )>,
+                                OcpiPatch(patch): OcpiPatch<serde_json::Value>|
+                                -> Result<_, OcpiErrorResponse> {
+                        let (context, owner) = owned_context(
+                            auth,
+                            ids,
+                            routing,
+                            &ModuleId::Locations,
+                            &country_code,
+                            &party_id,
+                        )?;
+                        let ids = context.ids.clone();
+                        patch_evse
+                            .patch(owner, location_id, Some(evse_uid), None, patch, context)
+                            .await
+                            .map(|()| OcpiReply::<()>::no_content().with_ids(ids.clone()))
+                            .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids))
+                    },
+                ),
+            )
+            .route(
+                &receiver_path(
+                    prefix.as_deref(),
+                    "/locations/{country_code}/{party_id}/{location_id}/{evse_uid}/{connector_id}",
+                ),
+                put(
+                    async move |auth: Auth,
+                                ids: Ids,
+                                routing: Routing,
+                                Path((country_code, party_id, location_id, evse_uid, connector_id)): Path<
+                        (String, String, String, String, String),
+                    >,
+                                OcpiJson(connector): OcpiJson<crate::v2_3_0::locations::Connector>|
+                                -> Result<_, OcpiErrorResponse> {
+                        let (context, owner) = owned_context(
+                            auth,
+                            ids,
+                            routing,
+                            &ModuleId::Locations,
+                            &country_code,
+                            &party_id,
+                        )?;
+                        let ids = context.ids.clone();
+                        sub_object_matches_path("id", &connector_id, connector.id.as_str())
+                            .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids.clone()))?;
+                        put_connector
+                            .put_connector(owner, location_id, evse_uid, connector, context)
+                            .await
+                            .map(|created| {
+                                OcpiReply::<()>::no_content()
+                                    .with_http_status(status_of(created))
+                                    .with_ids(ids.clone())
+                            })
+                            .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids))
+                    },
+                )
+                .patch(
+                    async move |auth: Auth,
+                                ids: Ids,
+                                routing: Routing,
+                                Path((country_code, party_id, location_id, evse_uid, connector_id)): Path<
+                        (String, String, String, String, String),
+                    >,
+                                OcpiPatch(patch): OcpiPatch<serde_json::Value>|
+                                -> Result<_, OcpiErrorResponse> {
+                        let (context, owner) = owned_context(
+                            auth,
+                            ids,
+                            routing,
+                            &ModuleId::Locations,
+                            &country_code,
+                            &party_id,
+                        )?;
+                        let ids = context.ids.clone();
+                        patch_connector
+                            .patch(owner, location_id, Some(evse_uid), Some(connector_id), patch, context)
+                            .await
+                            .map(|()| OcpiReply::<()>::no_content().with_ids(ids.clone()))
                             .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids))
                     },
                 ),
@@ -690,12 +782,18 @@ impl OcpiRouter {
                 async move |auth: Auth,
                             ids: Ids,
                             routing: Routing,
-                            Path((country_code, party_id, _token_uid)): Path<(String, String, String)>,
+                            Path((country_code, party_id, token_uid)): Path<(String, String, String)>,
                             OcpiJson(token): OcpiJson<crate::v2_3_0::tokens::Token>|
                             -> Result<_, OcpiErrorResponse> {
                     let (context, owner) =
                         owned_context(auth, ids, routing, &ModuleId::Tokens, &country_code, &party_id)?;
                     let ids = context.ids.clone();
+                    pushed_matches_path_as(
+                        "uid",
+                        (&country_code, &party_id, &token_uid),
+                        (token.country_code.as_str(), token.party_id.as_str(), token.uid.as_str()),
+                    )
+                    .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids.clone()))?;
                     put_one
                         .put_token(owner, token, context)
                         .await
@@ -897,12 +995,17 @@ impl OcpiRouter {
                 async move |auth: Auth,
                             ids: Ids,
                             routing: Routing,
-                            Path((country_code, party_id, _session_id)): Path<(String, String, String)>,
+                            Path((country_code, party_id, session_id)): Path<(String, String, String)>,
                             OcpiJson(session): OcpiJson<crate::v2_3_0::sessions::Session>|
                             -> Result<_, OcpiErrorResponse> {
                     let (context, owner) =
                         owned_context(auth, ids, routing, &ModuleId::Sessions, &country_code, &party_id)?;
                     let ids = context.ids.clone();
+                    pushed_matches_path(
+                        (&country_code, &party_id, &session_id),
+                        (session.country_code.as_str(), session.party_id.as_str(), session.id.as_str()),
+                    )
+                    .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids.clone()))?;
                     put_one
                         .put_session(owner, session, context)
                         .await
@@ -994,14 +1097,111 @@ impl OcpiRouter {
                 async move |auth: Auth,
                             ids: Ids,
                             routing: Routing,
-                            Path((country_code, party_id, _tariff_id)): Path<(String, String, String)>,
+                            Path((country_code, party_id, tariff_id)): Path<(String, String, String)>,
                             OcpiJson(tariff): OcpiJson<crate::v2_3_0::tariffs::Tariff>|
                             -> Result<_, OcpiErrorResponse> {
                     let (context, owner) =
                         owned_context(auth, ids, routing, &ModuleId::Tariffs, &country_code, &party_id)?;
                     let ids = context.ids.clone();
+                    pushed_matches_path(
+                        (&country_code, &party_id, &tariff_id),
+                        (tariff.country_code.as_str(), tariff.party_id.as_str(), tariff.id.as_str()),
+                    )
+                    .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids.clone()))?;
                     put_one
                         .put_tariff(owner, tariff, context)
+                        .await
+                        .map(|created| {
+                            OcpiReply::<()>::no_content()
+                                .with_http_status(status_of(created))
+                                .with_ids(ids.clone())
+                        })
+                        .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids))
+                },
+            )
+            // On the object route itself, the URL the client builds: no trailing slash.
+            .delete(
+                async move |auth: Auth,
+                            ids: Ids,
+                            routing: Routing,
+                            Path((country_code, party_id, tariff_id)): Path<(String, String, String)>|
+                            -> Result<_, OcpiErrorResponse> {
+                    let (context, owner) =
+                        owned_context(auth, ids, routing, &ModuleId::Tariffs, &country_code, &party_id)?;
+                    let ids = context.ids.clone();
+                    delete_one
+                        .delete_tariff(owner, tariff_id, context)
+                        .await
+                        .map(|()| OcpiReply::<()>::no_content().with_ids(ids.clone()))
+                        .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids))
+                },
+            ),
+        );
+        self
+    }
+
+    /// Mounts the Invoice Reconciliation Sender interface: the records this party issued, to be
+    /// pulled.
+    #[must_use]
+    pub fn invoice_reconciliation_sender<H: InvoiceReconciliationSender>(mut self, handler: H) -> Self {
+        let handler = Arc::new(handler);
+        self.mounted.add(ModuleId::InvoiceReconciliation, InterfaceRole::Sender);
+        self.router = self.router.route(
+            "/invoicereconciliation",
+            get(
+                async move |auth: Auth,
+                            ids: Ids,
+                            routing: Routing,
+                            PageParams(query): PageParams,
+                            State(state): State<Arc<OcpiState>>|
+                            -> Result<_, OcpiErrorResponse> {
+                    let context = context_of(auth, ids, routing, &ModuleId::InvoiceReconciliation)?;
+                    let ids = context.ids.clone();
+                    handler
+                        .list(query, context)
+                        .await
+                        .map(|page| page_reply(page, &state).with_ids(ids.clone()))
+                        .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids))
+                },
+            ),
+        );
+        self
+    }
+
+    /// Mounts the Invoice Reconciliation Receiver interface: `POST` to the collection, and
+    /// `GET`, `PUT` and `DELETE` on `{country_code}/{party_id}/{id}`.
+    ///
+    /// The `POST` URL names no owner, so the record's own `country_code`/`party_id` must be a
+    /// party the authenticated peer holds; a `PUT` body must name the party and id of its path.
+    #[must_use]
+    pub fn invoice_reconciliation_receiver<H: InvoiceReconciliationReceiver>(mut self, handler: H) -> Self {
+        use crate::v2_3_0::invoice_reconciliation::InvoiceReconciliationRecord;
+
+        let prefix = self.receiver_prefix();
+        let handler = Arc::new(handler);
+        self.mounted.add(ModuleId::InvoiceReconciliation, InterfaceRole::Receiver);
+        let post_one = Arc::clone(&handler);
+        let get_one = Arc::clone(&handler);
+        let put_one = Arc::clone(&handler);
+        let delete_one = handler;
+
+        self.router = self.router.route(
+            &receiver_path(prefix.as_deref(), "/invoicereconciliation"),
+            post(
+                async move |auth: Auth,
+                            ids: Ids,
+                            routing: Routing,
+                            OcpiJson(record): OcpiJson<InvoiceReconciliationRecord>|
+                            -> Result<_, OcpiErrorResponse> {
+                    let request_ids = ids.0.clone();
+                    let context = context_of(auth, ids, routing, &ModuleId::InvoiceReconciliation)?;
+                    context
+                        .peer
+                        .check_ownership(&record.owner_party())
+                        .map_err(|e| OcpiErrorResponse::new(e).with_ids(request_ids))?;
+                    let ids = context.ids.clone();
+                    post_one
+                        .post_record(record, context)
                         .await
                         .map(|created| {
                             OcpiReply::<()>::no_content()
@@ -1013,18 +1213,78 @@ impl OcpiRouter {
             ),
         );
         self.router = self.router.route(
-            &receiver_path(prefix.as_deref(), "/tariffs/{country_code}/{party_id}/{tariff_id}/"),
-            delete(
+            &receiver_path(prefix.as_deref(), "/invoicereconciliation/{country_code}/{party_id}/{id}"),
+            get(
                 async move |auth: Auth,
                             ids: Ids,
                             routing: Routing,
-                            Path((country_code, party_id, tariff_id)): Path<(String, String, String)>|
+                            Path((country_code, party_id, id)): Path<(String, String, String)>|
                             -> Result<_, OcpiErrorResponse> {
-                    let (context, owner) =
-                        owned_context(auth, ids, routing, &ModuleId::Tariffs, &country_code, &party_id)?;
+                    let (context, owner) = owned_context(
+                        auth,
+                        ids,
+                        routing,
+                        &ModuleId::InvoiceReconciliation,
+                        &country_code,
+                        &party_id,
+                    )?;
+                    let ids = context.ids.clone();
+                    get_one
+                        .record(owner, id, context)
+                        .await
+                        .map(|r| OcpiReply::ok(r).with_ids(ids.clone()))
+                        .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids))
+                },
+            )
+            .put(
+                async move |auth: Auth,
+                            ids: Ids,
+                            routing: Routing,
+                            Path((country_code, party_id, id)): Path<(String, String, String)>,
+                            OcpiJson(record): OcpiJson<InvoiceReconciliationRecord>|
+                            -> Result<_, OcpiErrorResponse> {
+                    let (context, owner) = owned_context(
+                        auth,
+                        ids,
+                        routing,
+                        &ModuleId::InvoiceReconciliation,
+                        &country_code,
+                        &party_id,
+                    )?;
+                    let ids = context.ids.clone();
+                    pushed_matches_path(
+                        (&country_code, &party_id, &id),
+                        (record.country_code.as_str(), record.party_id.as_str(), record.id.as_str()),
+                    )
+                    .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids.clone()))?;
+                    put_one
+                        .put_record(owner, record, context)
+                        .await
+                        .map(|created| {
+                            OcpiReply::<()>::no_content()
+                                .with_http_status(status_of(created))
+                                .with_ids(ids.clone())
+                        })
+                        .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids))
+                },
+            )
+            .delete(
+                async move |auth: Auth,
+                            ids: Ids,
+                            routing: Routing,
+                            Path((country_code, party_id, id)): Path<(String, String, String)>|
+                            -> Result<_, OcpiErrorResponse> {
+                    let (context, owner) = owned_context(
+                        auth,
+                        ids,
+                        routing,
+                        &ModuleId::InvoiceReconciliation,
+                        &country_code,
+                        &party_id,
+                    )?;
                     let ids = context.ids.clone();
                     delete_one
-                        .delete_tariff(owner, tariff_id, context)
+                        .delete_record(owner, id, context)
                         .await
                         .map(|()| OcpiReply::<()>::no_content().with_ids(ids.clone()))
                         .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids))
@@ -1361,8 +1621,6 @@ impl OcpiRouter {
     }
 
     /// Mounts the Payments Sender interface: the terminals and financial advice this PTP owns.
-    #[cfg(feature = "payments")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "payments")))]
     #[must_use]
     pub fn payments_sender<H: PaymentsSender>(mut self, handler: H) -> Self {
         self.check_interface_conflict(&ModuleId::Payments, InterfaceRole::Sender);
@@ -1533,8 +1791,6 @@ impl OcpiRouter {
     ///
     /// Note the `POST`: unlike every other Receiver interface in OCPI these objects are created
     /// with `POST` and their URLs carry no owning party.
-    #[cfg(feature = "payments")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "payments")))]
     #[must_use]
     pub fn payments_receiver<H: PaymentsReceiver>(mut self, handler: H) -> Self {
         self.check_interface_conflict(&ModuleId::Payments, InterfaceRole::Receiver);
@@ -1744,9 +2000,7 @@ struct ActiveProfileQuery {
 ///
 /// This is not a merge patch — nothing is being merged — so it is decoded as a plain JSON object
 /// and wrapped, rather than going through the [`OcpiPatch`] extractor and picking up the rule
-/// that a `PATCH` must carry `last_updated`. Payments is the only module with such a body, so it
-/// is gated with it.
-#[cfg(feature = "payments")]
+/// that a `PATCH` must carry `last_updated`. Payments is the only module with such a body.
 fn partial_object<T>(body: &[u8]) -> Result<crate::transport::Patch<T>, OcpiError> {
     let value: serde_json::Value =
         serde_json::from_slice(body).map_err(|e| OcpiError::MalformedJson(e.to_string()))?;
@@ -1894,6 +2148,55 @@ fn owned_context(
         .map_err(|e| OcpiErrorResponse::new(e).with_ids(request_ids.clone()))?;
     context.peer.check_ownership(&owner).map_err(|e| OcpiErrorResponse::new(e).with_ids(request_ids))?;
     Ok((context, owner))
+}
+
+/// Refuses a pushed client-owned object whose body names another party or another id than the
+/// URL it was pushed to, before the handler sees it.
+///
+/// The path is what ownership was checked against; a body that disagrees with it would reach the
+/// handler as the path owner's object while naming someone else's. Identifiers are `CiString`s,
+/// so the comparison ignores case.
+///
+/// > *"server implementations are advised to return 2001 when the {object-id} in the URL is
+/// > different from the id in the object being pushed"*
+///
+/// Spec: 2.3.0 §transport_and_format_client_owned_object_push
+fn pushed_matches_path(path: (&str, &str, &str), body: (&str, &str, &str)) -> Result<(), OcpiError> {
+    pushed_matches_path_as("id", path, body)
+}
+
+/// Refuses an EVSE or Connector whose own identifier differs from the one in the URL it was
+/// pushed to — the same rule as [`pushed_matches_path`], for objects that carry no owner.
+fn sub_object_matches_path(field: &str, in_path: &str, in_body: &str) -> Result<(), OcpiError> {
+    if in_path.eq_ignore_ascii_case(in_body) {
+        Ok(())
+    } else {
+        Err(OcpiError::Decode {
+            path: format!("/{field}"),
+            message: format!("the object's {field} {in_body:?} does not match the {in_path:?} in the URL"),
+        })
+    }
+}
+
+/// [`pushed_matches_path`] for an object whose identifier is not called `id` — a Token's `uid`.
+fn pushed_matches_path_as(
+    id_field: &str,
+    path: (&str, &str, &str),
+    body: (&str, &str, &str),
+) -> Result<(), OcpiError> {
+    for (field, in_path, in_body) in
+        [("country_code", path.0, body.0), ("party_id", path.1, body.1), (id_field, path.2, body.2)]
+    {
+        if !in_path.eq_ignore_ascii_case(in_body) {
+            return Err(OcpiError::Decode {
+                path: format!("/{field}"),
+                message: format!(
+                    "the object's {field} {in_body:?} does not match the {in_path:?} in the URL"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Decodes the body of `POST {commands}/{command}` into the right command object.

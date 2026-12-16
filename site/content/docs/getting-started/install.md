@@ -18,11 +18,10 @@ envelope OCPI messages without pulling in an HTTP stack.
 
 | Feature | Pulls in | What it gives you |
 |---|---|---|
-| `v2_3_0` | — | the OCPI 2.3.0 **core** wire model, 58 objects, Invoice Reconciliation included. The canonical model of this crate |
+| `v2_3_0` | — | the OCPI 2.3.0 **edition 2** wire model, 60 objects, Payments and Invoice Reconciliation included. The canonical model of this crate |
 | `v2_2_1` | `v2_3_0` | the OCPI 2.2.1 wire model, 53 objects, defined as a delta |
 | `v2_1_1` | `v2_3_0` | the OCPI 2.1.1 wire model, 33 objects, for legacy peers |
 | `bookings` | `v2_3_0` | the Bookings module of the 2.3.0 `bookings` release branch, and the fields it adds to core objects |
-| `payments` | `v2_3_0` | the Payments module of the 2.3.0 `payments` release branch, and `Tariff.preauthorize_amount` |
 | `transport` | — | envelope, status codes, headers, credentials tokens, pagination, routing, PATCH |
 | `client` | `transport`, `v2_3_0`, `convert`, `reqwest`, `tokio` | async client and the registration handshake |
 | `server` | `transport`, `v2_3_0`, `convert`, `axum`, `tokio` | the router and its module traits |
@@ -38,11 +37,10 @@ envelope OCPI messages without pulling in an HTTP stack.
 The [conformance runner](@/docs/layers/conformance.md) comes with `client`; it needs no feature of its
 own.
 
-**Payments and Bookings are release branches, not core.** OCPI 2.3.0 is published as a core
-release plus two branches, and each branch adds a module *and* a field or two to core objects —
-`Tariff.preauthorize_amount` for Payments, `Cdr.booking_id` for Bookings. The features mirror that:
-enable `payments` to speak to a Payment Terminal Provider, and the Tariff field comes with it.
-Invoice Reconciliation is core and needs no feature. Which release defines what is
+**Payments is core; Bookings is a branch.** `v2_3_0` follows OCPI 2.3.0 *edition 2*, the text sent
+to CEN-CENELEC, which includes Payments (with `Tariff.preauthorize_amount`) and Invoice
+Reconciliation. Bookings is a release branch that adds a module and `Cdr.booking_id`; the
+`bookings` feature mirrors it. Which release defines what is
 [checked](@/docs/reference/traceability.md) against pinned sources, not remembered.
 
 `client`, `server` and `hub` enable `convert` for the same reason they enable `v2_3_0`: they speak

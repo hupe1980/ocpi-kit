@@ -211,12 +211,58 @@ impl fmt::Display for Report {
     }
 }
 
-/// The modules whose Sender interface the runner will pull one page from.
+/// One collection on a Sender interface that the runner pulls a page from.
 ///
-/// All of them are list endpoints whose objects this crate models, so a page can be decoded and
-/// validated. Nothing here writes.
-const PULLABLE: &[ModuleId] =
-    &[ModuleId::Locations, ModuleId::Sessions, ModuleId::Cdrs, ModuleId::Tariffs, ModuleId::Tokens];
+/// Every entry is a `GET` on a list of objects the peer owns, decoded as an object this crate
+/// models, so a page can be validated. Nothing here writes: a conformance run against a
+/// production peer must leave it as it found it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Pull {
+    module: ModuleId,
+    /// The collection under the module's URL, for a module that publishes more than one.
+    collection: Option<&'static str>,
+}
+
+impl Pull {
+    const fn module(module: ModuleId) -> Self {
+        Self { module, collection: None }
+    }
+
+    /// The collection's URL, given the module's Sender URL.
+    fn url(&self, module_url: &Url) -> Url {
+        let endpoint = crate::transport::SenderEndpoint::new(module_url.clone());
+        match self.collection {
+            None => module_url.clone(),
+            Some(TERMINALS) => endpoint.payments_terminals().base().clone(),
+            Some(_) => endpoint.payments_financial_advice_confirmations().base().clone(),
+        }
+    }
+}
+
+impl core::fmt::Display for Pull {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.collection {
+            None => write!(f, "{}", self.module),
+            Some(collection) => write!(f, "{}/{collection}", self.module),
+        }
+    }
+}
+
+const TERMINALS: &str = "terminals";
+const CONFIRMATIONS: &str = "financial-advice-confirmations";
+
+/// The collections the runner pulls, in report order.
+const PULLABLE: &[Pull] = &[
+    Pull::module(ModuleId::Locations),
+    Pull::module(ModuleId::Sessions),
+    Pull::module(ModuleId::Cdrs),
+    Pull::module(ModuleId::Tariffs),
+    Pull::module(ModuleId::Tokens),
+    Pull::module(ModuleId::HubClientInfo),
+    Pull::module(ModuleId::InvoiceReconciliation),
+    Pull { module: ModuleId::Payments, collection: Some(TERMINALS) },
+    Pull { module: ModuleId::Payments, collection: Some(CONFIRMATIONS) },
+];
 
 /// Drives a peer through the checks.
 #[derive(Clone, Debug)]
@@ -527,10 +573,9 @@ impl Conformance {
     ) {
         const SPEC: &str = "2.3.0 §transport_and_format_authorization_header";
 
-        let Some((module, url)) = PULLABLE
-            .iter()
-            .find_map(|m| details.url(m, InterfaceRole::Sender).map(|u| (m.clone(), u.clone())))
-        else {
+        let Some((module, url)) = PULLABLE.iter().find_map(|p| {
+            details.url(&p.module, InterfaceRole::Sender).map(|u| (p.module.clone(), p.url(u)))
+        }) else {
             report.skip(
                 "auth.unauthenticated",
                 "an unauthenticated request is refused",
@@ -576,30 +621,24 @@ impl Conformance {
 
     /// One page from every Sender interface the peer offers.
     async fn check_modules(&self, transport: &Transport, report: &mut Report, details: &VersionDetails) {
-        for module in PULLABLE {
-            let Some(url) = details.url(module, InterfaceRole::Sender) else {
+        for pull in PULLABLE {
+            let Some(url) = details.url(&pull.module, InterfaceRole::Sender) else {
                 report.skip(
                     "module.page",
-                    &format!("{module} Sender returns a decodable page"),
+                    &format!("{pull} Sender returns a decodable page"),
                     "not offered by this peer",
                     "2.3.0 §transport_and_format_pagination",
                 );
                 continue;
             };
-            self.check_one_module(transport, report, module, url).await;
+            self.check_one_module(transport, report, pull, &pull.url(url)).await;
         }
     }
 
-    async fn check_one_module(
-        &self,
-        transport: &Transport,
-        report: &mut Report,
-        module: &ModuleId,
-        url: &Url,
-    ) {
+    async fn check_one_module(&self, transport: &Transport, report: &mut Report, pull: &Pull, url: &Url) {
         const SPEC: &str = "2.3.0 §transport_and_format_pagination";
         let query = PageQuery::new().with_limit(self.page_limit);
-        let request = OcpiRequest::new(http::Method::GET, query.apply_to(url), module.clone())
+        let request = OcpiRequest::new(http::Method::GET, query.apply_to(url), pull.module.clone())
             .with_ids(RequestIds::generate());
 
         // Decoded as `Value` first: a page that fails to decode into the typed object is a
@@ -609,7 +648,7 @@ impl Conformance {
             Err(e) => {
                 report.fail(
                     "module.page",
-                    &format!("{module} Sender returns a decodable page"),
+                    &format!("{pull} Sender returns a decodable page"),
                     e.to_string(),
                     SPEC,
                 );
@@ -619,7 +658,7 @@ impl Conformance {
 
         report.pass(
             "module.page",
-            &format!("{module} Sender returns a decodable page"),
+            &format!("{pull} Sender returns a decodable page"),
             format!("{} object(s)", page.items.len()),
             SPEC,
         );
@@ -627,7 +666,7 @@ impl Conformance {
         let count = page.items.len() as u64;
         report.assert(
             "module.limit",
-            &format!("{module} honours the requested limit"),
+            &format!("{pull} honours the requested limit"),
             count <= self.page_limit,
             format!("asked for at most {}, got {count}", self.page_limit),
             SPEC,
@@ -637,7 +676,7 @@ impl Conformance {
             Some(limit) => {
                 report.assert(
                     "module.xlimit",
-                    &format!("{module} reports X-Limit consistently"),
+                    &format!("{pull} reports X-Limit consistently"),
                     count <= limit,
                     format!("X-Limit: {limit}, body carried {count}"),
                     SPEC,
@@ -645,7 +684,7 @@ impl Conformance {
             }
             None => report.warn(
                 "module.xlimit",
-                &format!("{module} sends an X-Limit header"),
+                &format!("{pull} sends an X-Limit header"),
                 "absent, so a client cannot tell whether its limit was reduced",
                 SPEC,
             ),
@@ -656,7 +695,7 @@ impl Conformance {
                 let expects_next = total > count;
                 report.assert(
                     "module.link",
-                    &format!("{module} sends Link: rel=\"next\" exactly when there is more"),
+                    &format!("{pull} sends Link: rel=\"next\" exactly when there is more"),
                     expects_next == page.meta.next.is_some(),
                     format!(
                         "X-Total-Count: {total}, this page: {count}, next link: {}",
@@ -667,7 +706,7 @@ impl Conformance {
             }
             None => report.warn(
                 "module.total",
-                &format!("{module} sends an X-Total-Count header"),
+                &format!("{pull} sends an X-Total-Count header"),
                 "absent, so a client cannot size the crawl",
                 SPEC,
             ),
@@ -679,16 +718,16 @@ impl Conformance {
                 == url.parse().ok().and_then(|u| u.host_str().map(str::to_owned));
             report.assert(
                 "module.link_host",
-                &format!("{module}'s next link stays on the same host"),
+                &format!("{pull}'s next link stays on the same host"),
                 same_host && transport.url_policy().check(next).is_ok(),
-                format!("{module} pages on to {next}"),
+                format!("{pull} pages on to {next}"),
                 SPEC,
             );
         }
 
-        Self::check_objects(report, module, &page.items);
-        self.check_offset(transport, report, module, url, &page).await;
-        self.check_date_from(transport, report, module, url, &page).await;
+        Self::check_objects(report, pull, &page.items);
+        self.check_offset(transport, report, pull, url, &page).await;
+        self.check_date_from(transport, report, pull, url, &page).await;
     }
 
     /// Whether the peer actually applies `offset`.
@@ -704,18 +743,18 @@ impl Conformance {
         &self,
         transport: &Transport,
         report: &mut Report,
-        module: &ModuleId,
+        pull: &Pull,
         url: &Url,
         first: &Page<serde_json::Value>,
     ) {
         const SPEC: &str = "2.3.0 §transport_and_format_pagination";
-        let title = format!("{module} applies the offset parameter");
+        let title = format!("{pull} applies the offset parameter");
         if first.items.len() < 2 {
             report.skip("module.offset", &title, "fewer than two objects to distinguish", SPEC);
             return;
         }
         let query = PageQuery::new().with_offset(1).with_limit(1);
-        let request = OcpiRequest::new(http::Method::GET, query.apply_to(url), module.clone())
+        let request = OcpiRequest::new(http::Method::GET, query.apply_to(url), pull.module.clone())
             .with_ids(RequestIds::generate());
         match transport.send_page::<serde_json::Value>(&request, &self.token, &self.quirks).await {
             Err(e) => report.fail("module.offset", &title, e.to_string(), SPEC),
@@ -755,12 +794,12 @@ impl Conformance {
         &self,
         transport: &Transport,
         report: &mut Report,
-        module: &ModuleId,
+        pull: &Pull,
         url: &Url,
         first: &Page<serde_json::Value>,
     ) {
         const SPEC: &str = "2.3.0 §transport_and_format_pagination";
-        let title = format!("{module} applies the date_from filter");
+        let title = format!("{pull} applies the date_from filter");
         let Some(newest) = first.items.iter().filter_map(last_updated).max() else {
             report.skip("module.date_from", &title, "no object carried a usable last_updated", SPEC);
             return;
@@ -775,7 +814,7 @@ impl Conformance {
             return;
         };
         let query = PageQuery::since(after).with_limit(self.page_limit);
-        let request = OcpiRequest::new(http::Method::GET, query.apply_to(url), module.clone())
+        let request = OcpiRequest::new(http::Method::GET, query.apply_to(url), pull.module.clone())
             .with_ids(RequestIds::generate());
         match transport.send_page::<serde_json::Value>(&request, &self.token, &self.quirks).await {
             Err(e) => report.fail("module.date_from", &title, e.to_string(), SPEC),
@@ -802,7 +841,7 @@ impl Conformance {
     }
 
     /// Re-decodes the page as the typed object and validates each one.
-    fn check_objects(report: &mut Report, module: &ModuleId, items: &[serde_json::Value]) {
+    fn check_objects(report: &mut Report, pull: &Pull, items: &[serde_json::Value]) {
         macro_rules! typed {
             ($ty:ty) => {{
                 let mut decoded = 0usize;
@@ -824,19 +863,25 @@ impl Conformance {
             }};
         }
 
-        let (decoded, problems) = match module {
-            ModuleId::Locations => typed!(crate::v2_3_0::locations::Location),
-            ModuleId::Sessions => typed!(crate::v2_3_0::sessions::Session),
-            ModuleId::Cdrs => typed!(crate::v2_3_0::cdrs::Cdr),
-            ModuleId::Tariffs => typed!(crate::v2_3_0::tariffs::Tariff),
-            ModuleId::Tokens => typed!(crate::v2_3_0::tokens::Token),
+        let (decoded, problems) = match (&pull.module, pull.collection) {
+            (ModuleId::Locations, None) => typed!(crate::v2_3_0::locations::Location),
+            (ModuleId::Sessions, None) => typed!(crate::v2_3_0::sessions::Session),
+            (ModuleId::Cdrs, None) => typed!(crate::v2_3_0::cdrs::Cdr),
+            (ModuleId::Tariffs, None) => typed!(crate::v2_3_0::tariffs::Tariff),
+            (ModuleId::Tokens, None) => typed!(crate::v2_3_0::tokens::Token),
+            (ModuleId::HubClientInfo, None) => typed!(crate::v2_3_0::hub_client_info::ClientInfo),
+            (ModuleId::InvoiceReconciliation, None) => {
+                typed!(crate::v2_3_0::invoice_reconciliation::InvoiceReconciliationRecord)
+            }
+            (ModuleId::Payments, Some(TERMINALS)) => typed!(crate::v2_3_0::payments::Terminal),
+            (ModuleId::Payments, Some(_)) => typed!(crate::v2_3_0::payments::FinancialAdviceConfirmation),
             _ => return,
         };
 
         if problems.is_empty() {
             report.pass(
                 "module.objects",
-                &format!("{module} objects conform"),
+                &format!("{pull} objects conform"),
                 format!("{decoded} checked"),
                 "2.3.0 §types_types",
             );
@@ -848,7 +893,7 @@ impl Conformance {
             if problems.len() > 10 { format!(" (and {} more)", problems.len() - 10) } else { String::new() };
         report.warn(
             "module.objects",
-            &format!("{module} objects conform"),
+            &format!("{pull} objects conform"),
             format!("{shown}{suffix}"),
             "2.3.0 §types_types",
         );
@@ -949,21 +994,43 @@ mod tests {
 
     #[test]
     fn only_read_only_modules_are_pulled() {
-        // A conformance run must not write, so the pull list holds no module whose Sender
-        // interface is anything but a list of objects the peer owns.
-        for module in PULLABLE {
+        // A conformance run must not write, so every pull is a GET on a Sender list of objects
+        // the peer owns, and each one decodes as an object this crate models.
+        for pull in PULLABLE {
             assert!(
                 matches!(
-                    module,
-                    ModuleId::Locations
-                        | ModuleId::Sessions
-                        | ModuleId::Cdrs
-                        | ModuleId::Tariffs
-                        | ModuleId::Tokens
+                    (&pull.module, pull.collection),
+                    (
+                        ModuleId::Locations
+                            | ModuleId::Sessions
+                            | ModuleId::Cdrs
+                            | ModuleId::Tariffs
+                            | ModuleId::Tokens
+                            | ModuleId::HubClientInfo
+                            | ModuleId::InvoiceReconciliation,
+                        None
+                    ) | (ModuleId::Payments, Some(TERMINALS | CONFIRMATIONS))
                 ),
-                "{module} is not a read-only Sender list endpoint"
+                "{pull} is not a read-only Sender list endpoint"
             );
         }
+    }
+
+    #[test]
+    fn a_payments_pull_reaches_its_own_collection() {
+        let base = Url::new("https://peer.example/ocpi/2.3.0/payments").unwrap();
+        let urls: Vec<String> = PULLABLE
+            .iter()
+            .filter(|p| p.module == ModuleId::Payments)
+            .map(|p| p.url(&base).as_str().to_owned())
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "https://peer.example/ocpi/2.3.0/payments/terminals",
+                "https://peer.example/ocpi/2.3.0/payments/financial-advice-confirmations"
+            ]
+        );
     }
 
     #[test]

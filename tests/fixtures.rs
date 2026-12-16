@@ -555,15 +555,15 @@ fn expectations_2_1_1() -> BTreeMap<&'static str, Expect> {
     m
 }
 
-/// The 2.3.0 `payments` release branch carries the whole 2.3.0 core plus the Payments module.
-///
-/// Payments is not part of 2.3.0 core — the branch defines it, the same shape the Bookings module
-/// has — so its examples live in this corpus and not in the core one.
-#[cfg(feature = "payments")]
-fn expectations_payments() -> BTreeMap<&'static str, Expect> {
+/// The Payments examples edition 2 carries. Not part of the bookings branch's corpus, which
+/// forked before Payments was merged into 2.3.0.
+fn payments_examples(m: &mut BTreeMap<&'static str, Expect>) {
     use ocpi_kit::v2_3_0::payments::{FinancialAdviceConfirmation, Terminal};
 
-    let mut m = expectations_2_3_0();
+    const PRICE_SHAPE: &str = "writes `total_costs` as `{excl_vat, incl_vat}`, the OCPI 2.2.1 `Price`, \
+         though the field is the 2.3.0 `Price` (`before_taxes`, `taxes`); the payments release \
+         branch corrected the examples, edition 2 did not";
+
     m.insert("payment_terminal_location_assignment.json", Expect::Ok(roundtrip!(serde_json::Value)));
     for f in [
         "payment_terminal_activate.json",
@@ -571,29 +571,33 @@ fn expectations_payments() -> BTreeMap<&'static str, Expect> {
         "payment_terminal_example_assigned_locations.json",
         "payment_terminal_example_assigned_locations_assigned_evses.json",
         "payment_terminal_example_newly_created.json",
-        // `terminal_id` and `last_updated`, the two required fields — since the payments branch's
-        // 2026 correction, which added the `last_updated` it used to omit.
-        "payment_terminal_create_minimal.json",
     ] {
         m.insert(f, Expect::Ok(roundtrip!(Terminal)));
     }
+    m.insert(
+        "payment_terminal_create_minimal.json",
+        Expect::Erratum(
+            roundtrip!(Terminal),
+            "omits `last_updated`, which the Terminal table makes required (cardinality 1); the \
+             payments release branch added it, edition 2 did not",
+        ),
+    );
     // A PUT body whose `terminal_id` is carried by the URL rather than the body.
     m.insert("payment_terminal_put_update.json", Expect::Ok(roundtrip!(serde_json::Value)));
-    // Rewritten into the 2.3.0 `Price` shape by the payments branch's 2026 correction.
     for f in [
         "payment_financial_advice_confirmation_create.json",
         "payment_financial_advice_confirmation_example_success.json",
     ] {
-        m.insert(f, Expect::Ok(roundtrip!(FinancialAdviceConfirmation)));
+        m.insert(f, Expect::Erratum(roundtrip!(FinancialAdviceConfirmation), PRICE_SHAPE));
     }
     m.insert(
         "payment_financial_advice_confirmation_example_failure.json",
         Expect::Erratum(
             roundtrip!(FinancialAdviceConfirmation),
-            "omits `eft_data`, which the object's own table makes required (`+`: one or more)",
+            "writes `total_costs` in the OCPI 2.2.1 `Price` shape, and omits `eft_data`, which \
+             the object's own table makes required (`+`: one or more)",
         ),
     );
-    m
 }
 
 /// The 2.3.0 `bookings` release branch carries the whole 2.3.0 core plus the Bookings module, so
@@ -650,7 +654,9 @@ fn expectations_bookings() -> BTreeMap<&'static str, Expect> {
 
 #[test]
 fn every_ocpi_2_3_0_example_round_trips() {
-    run_corpus("2.3.0", &expectations_2_3_0());
+    let mut expectations = expectations_2_3_0();
+    payments_examples(&mut expectations);
+    run_corpus("2.3.0", &expectations);
 }
 
 #[test]
@@ -668,10 +674,4 @@ fn every_ocpi_2_1_1_example_round_trips() {
 #[cfg(feature = "bookings")]
 fn every_ocpi_2_3_0_bookings_example_round_trips() {
     run_corpus("2.3.0-bookings", &expectations_bookings());
-}
-
-#[test]
-#[cfg(feature = "payments")]
-fn every_ocpi_2_3_0_payments_example_round_trips() {
-    run_corpus("2.3.0-payments", &expectations_payments());
 }

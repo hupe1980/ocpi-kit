@@ -462,9 +462,7 @@ impl Upgrade<new::tariffs::Tariff> for old::tariffs::Tariff {
             tariff_alt_url: self.tariff_alt_url,
             min_price: self.min_price.map(to_limit),
             max_price: self.max_price.map(to_limit),
-            // 2.2.1 has no Payments module to preauthorize for, and the field belongs to the
-            // 2.3.0 `payments` release branch.
-            #[cfg(feature = "payments")]
+            // 2.2.1 has no Payments module to preauthorize for.
             preauthorize_amount: None,
             elements: self.elements,
             tax_included: new::tariffs::TaxIncluded::No,
@@ -497,7 +495,6 @@ impl Downgrade<old::tariffs::Tariff> for new::tariffs::Tariff {
                  treats prices as excluding VAT",
             ),
         }
-        #[cfg(feature = "payments")]
         if self.preauthorize_amount.is_some() {
             lossy.record(
                 "/preauthorize_amount",

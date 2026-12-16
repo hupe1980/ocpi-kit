@@ -4,11 +4,15 @@
 //! re-exports the types that are byte-identical and defines only what changed, and
 //! [`crate::convert`] carries objects between them with an explicit account of what was lost.
 //!
+//! Pinned to **edition 2** (`2.3.0-ed2`), the text sent to CEN-CENELEC: core with Payments merged
+//! in. The `bookings` module is the one part still on a release branch, behind the `bookings` feature.
+//!
 //! # What 2.3.0 added
 //!
 //! | Area | Change |
 //! |---|---|
 //! | [`payments`] | new module: payment terminals and financial advice confirmations |
+//! | [`invoice_reconciliation`] | new module: which CDRs an invoice covers, so it can be checked |
 //! | [`types::Price`] | `{before_taxes, taxes[]}` replaces 2.2.1's `{excl_vat, incl_vat}` |
 //! | [`tariffs::TaxIncluded`] | new required `Tariff.tax_included`, for North American tax rules |
 //! | [`tariffs::PriceLimit`] | `min_price`/`max_price` gained an `after_taxes` bound |
@@ -50,8 +54,6 @@ pub mod versions;
 #[cfg_attr(docsrs, doc(cfg(feature = "bookings")))]
 pub mod bookings;
 
-#[cfg(feature = "payments")]
-#[cfg_attr(docsrs, doc(cfg(feature = "payments")))]
 pub mod payments;
 
 pub use cdrs::Cdr;
@@ -62,7 +64,6 @@ pub use locations::{Connector, Evse, Location};
 #[cfg(feature = "bookings")]
 pub use bookings::{Booking, BookingLocation, Calendar};
 
-#[cfg(feature = "payments")]
 pub use payments::{FinancialAdviceConfirmation, Terminal};
 pub use sessions::Session;
 pub use tariffs::Tariff;

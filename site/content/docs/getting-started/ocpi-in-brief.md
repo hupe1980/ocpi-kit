@@ -34,11 +34,11 @@ OCPI is organised into modules, each a REST resource with its own endpoint:
 
 `credentials` and `versions` are the configuration modules — how two parties meet. `locations`,
 `sessions`, `cdrs`, `tariffs`, `tokens`, `commands`, `chargingprofiles` and `hubclientinfo` are the
-functional modules that carry the actual traffic. OCPI 2.3.0 core adds `invoicereconciliation`,
-and its two **release branches** add `payments` and `Booking`.
+functional modules that carry the actual traffic. OCPI 2.3.0 adds `invoicereconciliation` and —
+since *edition 2*, the text sent to CEN-CENELEC — `payments`. A **release branch** adds `Booking`.
 
 A release branch is not a separate protocol: it is core plus one module, plus the fields that
-module adds to core objects. This crate has one cargo feature per branch, and which release defines
+module adds to core objects. This crate has a cargo feature for the branch, `bookings`, and which release defines
 what is [checked against pinned sources](@/docs/reference/traceability.md) rather than remembered —
 the branches do move.
 
@@ -109,8 +109,8 @@ get an HTTP error status at all. See [Transport](@/docs/layers/transport.md).
 
 ## Versions in the wild
 
-**2.2.1** is what most production traffic speaks. **2.3.0** is current, adding Payments (on its
-own release branch), richer parking and tax modelling. **2.1.1** is legacy but still deployed, and differs enough to
+**2.2.1** is what most production traffic speaks. **2.3.0** is current, adding Payments, Invoice
+Reconciliation, richer parking and tax modelling; this crate follows its edition 2. **2.1.1** is legacy but still deployed, and differs enough to
 need its own model. 3.0 is an unreleased draft.
 
 `ocpi-kit` implements all three, and converts between them with a report of what a translation

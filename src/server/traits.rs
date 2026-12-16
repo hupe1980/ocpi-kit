@@ -619,9 +619,7 @@ pub trait ChargingProfilesSender: Send + Sync + 'static {
 /// and the CPO drives them, which is why activation and location assignment are writes *on this
 /// interface* rather than pushes to the CPO.
 ///
-/// Spec: 2.3.0 payments branch §mod_payments_ptp_interface
-#[cfg(feature = "payments")]
-#[cfg_attr(docsrs, doc(cfg(feature = "payments")))]
+/// Spec: 2.3.0 §mod_payments_ptp_interface
 pub trait PaymentsSender: Send + Sync + 'static {
     /// `GET {payments}/terminals` — one page of Terminals.
     fn terminals(
@@ -700,9 +698,7 @@ pub trait PaymentsSender: Send + Sync + 'static {
 ///
 /// > *The POST should be used by the PTP to create a newly shipped terminal on the CPO's system.*
 ///
-/// Spec: 2.3.0 payments branch §mod_payments_cpo_interface
-#[cfg(feature = "payments")]
-#[cfg_attr(docsrs, doc(cfg(feature = "payments")))]
+/// Spec: 2.3.0 §mod_payments_cpo_interface
 pub trait PaymentsReceiver: Send + Sync + 'static {
     /// `GET {payments}/terminals/{terminal_id}` — what the CPO has stored.
     fn terminal(
@@ -735,6 +731,77 @@ pub trait PaymentsReceiver: Send + Sync + 'static {
         confirmation: crate::v2_3_0::payments::FinancialAdviceConfirmation,
         context: RequestContext,
     ) -> impl Future<Output = Handled<crate::v2_3_0::payments::FinancialAdviceConfirmation>> + Send;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Invoice Reconciliation
+// ---------------------------------------------------------------------------------------------
+
+/// The side of Invoice Reconciliation that issues invoices: serving its records to be pulled.
+///
+/// With *direct billing* that is the CPO; with *reverse billing* the eMSP. The interface is the
+/// same either way.
+///
+/// **Scope the listing to the requester.** A record says which CDRs one invoice to one party
+/// covers; [`RequestContext::peer`] names the authenticated party asking, and a record addressed
+/// to someone else is not theirs to read. The router authenticates; it cannot know whom each of
+/// your records was issued to.
+///
+/// Spec: 2.3.0 §mod_invoice_reconciliation_sender_interface
+pub trait InvoiceReconciliationSender: Send + Sync + 'static {
+    /// `GET {invoicereconciliation}` — one page of records, filtered by `last_updated`.
+    fn list(
+        &self,
+        query: PageQuery,
+        context: RequestContext,
+    ) -> impl Future<
+        Output = Handled<Page<crate::v2_3_0::invoice_reconciliation::InvoiceReconciliationRecord>>,
+    > + Send;
+}
+
+/// The side of Invoice Reconciliation that receives invoices: accepting records pushed to it.
+///
+/// Records are client-owned objects. The router has already checked that the authenticated peer
+/// holds the owning party — taken from the path for `GET`, `PUT` and `DELETE`, and from the
+/// record itself for `POST`, whose URL names no owner — and that a `PUT` body names the same
+/// party and id as its path.
+///
+/// > *"Deleting an Invoice Reconciliation Record indicates that the record itself was an error.
+/// > Errors in the referenced invoice or in the listed CDRs can be resolved by sending an updated
+/// > Invoice Reconciliation Record."*
+///
+/// Spec: 2.3.0 §mod_invoice_reconciliation_receiver_interface
+pub trait InvoiceReconciliationReceiver: Send + Sync + 'static {
+    /// `GET {invoicereconciliation}/{cc}/{party}/{id}`.
+    fn record(
+        &self,
+        owner: PartyRef,
+        id: String,
+        context: RequestContext,
+    ) -> impl Future<Output = Handled<crate::v2_3_0::invoice_reconciliation::InvoiceReconciliationRecord>> + Send;
+
+    /// `POST {invoicereconciliation}` — a new record.
+    fn post_record(
+        &self,
+        record: crate::v2_3_0::invoice_reconciliation::InvoiceReconciliationRecord,
+        context: RequestContext,
+    ) -> impl Future<Output = Handled<Created>> + Send;
+
+    /// `PUT {invoicereconciliation}/{cc}/{party}/{id}` — a corrected record.
+    fn put_record(
+        &self,
+        owner: PartyRef,
+        record: crate::v2_3_0::invoice_reconciliation::InvoiceReconciliationRecord,
+        context: RequestContext,
+    ) -> impl Future<Output = Handled<Created>> + Send;
+
+    /// `DELETE {invoicereconciliation}/{cc}/{party}/{id}` — the record itself was an error.
+    fn delete_record(
+        &self,
+        owner: PartyRef,
+        id: String,
+        context: RequestContext,
+    ) -> impl Future<Output = Handled<()>> + Send;
 }
 
 #[cfg(test)]

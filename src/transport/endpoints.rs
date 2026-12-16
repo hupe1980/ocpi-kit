@@ -95,13 +95,17 @@ impl SenderEndpoint {
 
     /// The Payments **terminals** collection, `{payments_endpoint_url}/terminals`.
     ///
-    /// > *"The two collections this module defines are reached at fixed sub-paths of that URL,
-    /// > so a peer can derive both from the one advertised endpoint."*
+    /// Edition 2 addresses the module's two collections through two endpoint variables,
+    /// `{payments_terminals_endpoint_url}` and `{payments_financial_advice_confirmation_endpoint_url}`,
+    /// under the one module identifier `payments` — which version discovery cannot express: an
+    /// `Endpoint` carries one URL per identifier and role. The payments release branch corrected
+    /// that to fixed sub-paths of the one advertised URL, and this is that reading:
     ///
-    /// Earlier text of the payments branch addressed the two collections through two endpoint
-    /// variables that version discovery could not express, and some peers advertised a sub-path
-    /// as their `payments` URL. Those still resolve: a base that already ends in the collection's
-    /// path is not extended again.
+    /// > *"The two collections this module defines are reached at fixed sub-paths of that URL,
+    /// > so a peer can derive both from the one advertised endpoint."* (payments branch)
+    ///
+    /// A peer that read edition 2 literally and advertised a collection as its `payments` URL
+    /// still resolves: a base that already ends in the collection's path is not extended again.
     #[must_use]
     pub fn payments_terminals(&self) -> Self {
         Self::new(sub_path(&self.base, "terminals"))

@@ -317,6 +317,18 @@ impl Validate for Cdr {
                 "is required to be set for a Credit CDR",
             );
         }
+        // "Only the values in the total_cost field SHALL contain the negative amounts of the
+        //  original CDR." A credit with a positive total adds to an invoice instead of correcting
+        // it, and nothing downstream can tell which sign the CPO meant.
+        if self.is_credit() && self.total_cost.before_taxes.is_positive() {
+            v.enter("total_cost");
+            v.report_at(
+                "before_taxes",
+                ViolationCode::Inconsistent,
+                "a Credit CDR's total_cost carries the negative amounts of the CDR it credits",
+            );
+            v.leave();
+        }
         if !self.is_credit() && self.credit_reference_id.is_some() {
             v.report_at(
                 "credit",
@@ -1221,6 +1233,29 @@ mod period_sequence_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_credit_cdr_with_a_positive_total_is_reported() {
+        // The example's embedded tariff predates `tax_included`, a recorded specification defect
+        // that has nothing to do with the sign of a credit.
+        let mut json: serde_json::Value =
+            serde_json::from_str(include_str!("../../fixtures/2.3.0/cdr_example.json")).unwrap();
+        json.as_object_mut().unwrap().remove("tariffs");
+        let original: Cdr = serde_json::from_value(json).unwrap();
+        let mut credit = original.clone();
+        credit.id = CiString::new(format!("{}-C", original.id.as_str())).unwrap();
+        credit.credit = Some(true);
+        credit.credit_reference_id = Some(CiString::new(original.id.as_str()).unwrap());
+        let wrong = credit.validate().expect_err("positive amounts on a credit");
+        assert!(wrong.iter().any(|v| v.pointer == "/total_cost/before_taxes"), "{wrong:?}");
+
+        credit.total_cost.before_taxes = -credit.total_cost.before_taxes;
+        let reported = credit.validate().err().unwrap_or_default();
+        assert!(
+            !reported.iter().any(|v| v.pointer.starts_with("/total_cost")),
+            "negative, as the specification writes a credit: {reported:?}"
+        );
+    }
 
     fn dim(t: CdrDimensionType, v: &str) -> CdrDimension {
         CdrDimension::new(t, v.parse().unwrap())

@@ -9,9 +9,10 @@ A Rust toolkit for [OCPI](https://evroaming.org/ocpi/) (Open Charge Point Interf
 that carries EV roaming traffic between Charge Point Operators (CPO), e-Mobility Service Providers
 (eMSP) and roaming hubs.
 
-It is not only a set of types. `ocpi-kit` gives you the wire models for **OCPI 2.3.0, 2.2.1 and
-2.1.1**, the transport envelope, an async client, an `axum` server, the pieces a **roaming hub**
-needs, an **auditable tariff engine**, and a CLI — behind cargo features, in one crate.
+It is not only a set of types. `ocpi-kit` gives you the wire models for **OCPI 2.3.0 edition 2**
+(Payments and Invoice Reconciliation included), **2.2.1 and 2.1.1**, the transport envelope, an
+async client, an `axum` server, the pieces a **roaming hub** needs, an **auditable tariff engine**,
+invoice reconciliation, and a CLI — behind cargo features, in one crate.
 
 ```console
 cargo add ocpi-kit
@@ -71,10 +72,10 @@ That is what lets two parties compare reasoning instead of comparing totals and 
 | Layer | Feature | What it gives you |
 |---|---|---|
 | `types` | *(always)* | `CiString`, `DateTime`, `Number`, `Url`, `Extensions`, RFC 6901 validation, eMAID and EVSE ID parsing |
-| `v2_3_0` | `v2_3_0` | the OCPI 2.3.0 core wire model — 58 objects, Invoice Reconciliation included |
+| `v2_3_0` | `v2_3_0` | the OCPI 2.3.0 edition 2 wire model — 60 objects, Payments and Invoice Reconciliation included |
 | `v2_2_1` | `v2_2_1` | the OCPI 2.2.1 wire model — 53 objects, as a delta from 2.3.0 |
 | `v2_1_1` | `v2_1_1` | the OCPI 2.1.1 wire model — 33 objects (legacy peers) |
-| `bookings` / `payments` | same | the two OCPI 2.3.0 release branches, and the fields each adds to a core object |
+| `bookings` | `bookings` | the OCPI 2.3.0 bookings release branch, and the field it adds to the CDR |
 | `convert` | `convert` | `Upgrade`/`Downgrade` between versions, with loss accounting — and the JSON-level bridge the client, server and hub use |
 | `transport` | `transport` | envelope, status codes, headers, credentials tokens, pagination, routing, PATCH |
 | `client` | `client` | async client over `reqwest`, registration handshake, paginated crawls, a typed client per module — canonical objects whatever the peer runs |
@@ -84,7 +85,7 @@ That is what lets two parties compare reasoning instead of comparing totals and 
 | `testkit` | `testkit` | validated samples, in-memory stores with spec-accurate pagination, and `MockPeer` — a complete, conformant OCPI party to point a partner at |
 | conformance runner | `client` | drive a live peer through the spec's rules, read-only |
 | `schema` | `schema` | `JsonSchema` for every wire type |
-| `ocpi` CLI | `cli` | `validate`, `versions`, `pull`, `price`, `lint`, `convert`, `conformance`, `serve-mock`, `schema` |
+| `ocpi` CLI | `cli` | `validate`, `versions`, `pull`, `price`, `reconcile`, `lint`, `convert`, `conformance`, `serve-mock`, `schema` |
 
 Default features are `v2_3_0`, `v2_2_1` and `transport`. `full` turns on everything except the CLI.
 `exact-json` makes the JSON boundary itself exact — every number read from and written as its
@@ -148,7 +149,8 @@ axum::serve(tokio::net::TcpListener::bind("0.0.0.0:8080").await?, app).await?;
 ```
 
 One trait per module and interface — Locations, Sessions, CDRs, Tariffs, Tokens, Commands,
-Charging Profiles, Payments, Hub Client Info and Credentials — and the router handles the rest:
+Charging Profiles, Payments, Hub Client Info, Invoice Reconciliation and Credentials — and the
+router handles the rest:
 
 * **The status-code rules.** Only the HTTP-layer errors get an HTTP error status; everything that
   reached the OCPI layer is `200 OK` with a four-digit code in the body. A rate limit returns
@@ -316,11 +318,11 @@ Both deserialise through `parse`, so a whitelist file loads into a `HashSet<Cont
 
 Every public item names the specification anchor it implements (`Spec: 2.3.0 §…`), and CI checks
 the crate against **pinned** specification sources: every object's fields, every enum's values,
-every field's cardinality and length, and all 279 of the specification's own examples, each with a
+every field's cardinality and length, and all 218 of the specification's own examples, each with a
 recorded expectation. A weekly job fails when an upstream branch moves.
 
 On top: property tests for the laws the crate relies on, seven fuzz targets seeded from the
-examples, mutation testing over the pricing engine, misbehaving mock peers, a hub relaying to real
+examples — one of them decoding every object in the model from a generated list CI keeps current — mutation testing over the pricing engine, misbehaving mock peers, a hub relaying to real
 servers asserting on the headers they received, and the conformance runner pointed at this crate's
 own server. Clippy `pedantic`, every feature pair, `cargo deny`. Exact arithmetic costs about 9× an
 `f64` add, under 2% of decoding the page it arrived on.

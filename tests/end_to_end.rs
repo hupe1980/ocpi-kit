@@ -374,6 +374,15 @@ async fn nested_evse_and_connector_urls_resolve() {
     assert_eq!(connector.id.as_str(), "1");
 }
 
+/// A sample Location owned by the partner the test token speaks for, as a pushed object must be:
+/// the router refuses a body whose owner differs from the URL's.
+fn partner_location(id: &str) -> Location {
+    let mut location = sample::location(id).expect("valid sample");
+    location.country_code = test_msp().country_code;
+    location.party_id = test_msp().party_id;
+    location
+}
+
 #[tokio::test]
 async fn a_client_owned_put_then_patch_round_trips() {
     let (server, cpo) = start(100, 0).await;
@@ -381,7 +390,7 @@ async fn a_client_owned_put_then_patch_round_trips() {
     let peer = peer_at(&server.base, test_token("c"));
     let receiver = client.peer(&peer, test_msp()).locations_receiver();
 
-    let location = sample::location("LOC-NEW").expect("valid sample");
+    let location = partner_location("LOC-NEW");
     receiver.put_location(&test_msp(), &location).await.expect("the PUT succeeds");
     assert_eq!(cpo.locations.len(), 1);
 
@@ -411,7 +420,7 @@ async fn a_failed_patch_falls_back_to_get_then_put() {
     let client = client();
     let peer = peer_at(&server.base, test_token("c"));
     let locations = client.peer(&peer, test_msp()).locations_receiver();
-    let location = sample::location("LOC-NEW").expect("valid sample");
+    let location = partner_location("LOC-NEW");
 
     // The object does not exist yet, so the PATCH fails.
     let patch = Patch::<Location>::from_value(serde_json::json!({
@@ -454,10 +463,7 @@ async fn a_patch_without_last_updated_never_reaches_the_handler() {
     let client = client();
     let peer = peer_at(&server.base, test_token("c"));
     let receiver = client.peer(&peer, test_msp()).locations_receiver();
-    receiver
-        .put_location(&test_msp(), &sample::location("LOC-NEW").expect("valid"))
-        .await
-        .expect("the PUT succeeds");
+    receiver.put_location(&test_msp(), &partner_location("LOC-NEW")).await.expect("the PUT succeeds");
 
     let patch: Patch<Location> = Patch::from_value(serde_json::json!({ "name": "Renamed" }));
     let error = receiver
@@ -494,8 +500,7 @@ async fn an_object_id_that_disagrees_with_the_url_is_a_2001() {
     let endpoint = ocpi_kit::transport::ReceiverEndpoint::new(server.base.join("receiver").join("locations"));
     let url = endpoint.location(&test_msp(), "WRONG-ID", None, None);
     let module = client.peer(&peer, test_msp()).module(ModuleId::Locations);
-    let error =
-        module.put(url, &sample::location("LOC-NEW").expect("valid")).await.expect_err("the ids disagree");
+    let error = module.put(url, &partner_location("LOC-NEW")).await.expect_err("the ids disagree");
     assert_eq!(error.status_code(), StatusCode::INVALID_PARAMETERS);
 }
 

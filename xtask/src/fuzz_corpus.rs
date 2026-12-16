@@ -2,10 +2,14 @@
 //!
 //! A coverage-guided fuzzer spends its first hours discovering that OCPI documents are JSON, that
 //! they have a `country_code`, that `last_updated` is an RFC 3339 timestamp. It does not have to:
-//! the specification ships 279 examples, and `fixtures/` already holds every one of them. Seeded
+//! the specification ships over two hundred examples, and `fixtures/` already holds every one of them. Seeded
 //! with those, the fuzzer starts from documents that decode and spends its budget on the parts
 //! that are hard — a `step_size` that overflows a block count, a patch that removes a required
 //! field, a `Price` that crosses a version boundary.
+//!
+//! The `wire` target reads a selector byte before the document, naming the object to decode it
+//! as. Each example is seeded once per object it actually decodes as, with that object's byte in
+//! front, from the same generated list the target is built from (`fuzz/objects.rs`).
 //!
 //! Two targets read *two* documents from one input, splitting it down the middle, so their seeds
 //! are pairs: a CDR followed by a Tariff, a Location followed by a patch. Building those pairs is
@@ -19,6 +23,20 @@
 use std::path::Path;
 
 use crate::Failure;
+
+include!("../../fuzz/objects.rs");
+
+fn decodes<T: serde::de::DeserializeOwned>(text: &str) -> bool {
+    serde_json::from_str::<T>(text).is_ok()
+}
+
+macro_rules! decoders {
+    ($($path:path => $kind:ident,)*) => {
+        /// Every object the `wire` target selects between, in selector order.
+        const DECODERS: &[fn(&str) -> bool] = &[$(decodes::<$path>),*];
+    };
+}
+for_each_object!(decoders);
 
 /// Writes a seed corpus for every fuzz target.
 ///
@@ -39,7 +57,7 @@ pub fn seed(root: &Path) -> Result<bool, Failure> {
     let locations = collect(&fixtures, |name| name.starts_with("location_example"))?;
 
     let mut written = 0;
-    written += write_each(&corpus.join("wire"), &all)?;
+    written += write_each(&corpus.join("wire"), &selected(&all))?;
     written += write_each(&corpus.join("envelope"), &envelopes(&all))?;
     written += write_each(&corpus.join("bridge"), &all)?;
     written += write_each(&corpus.join("patch"), &pairs(&locations, &patches))?;
@@ -78,6 +96,46 @@ fn collect(fixtures: &Path, wanted: impl Fn(&str) -> bool) -> Result<Vec<(String
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
+}
+
+/// Each document, and each object nested in it, once per object it decodes as, behind that
+/// object's selector byte.
+///
+/// The examples are whole documents, so most of the model — a Connector, a `PriceComponent`, a
+/// `CdrDimension` — is only ever seen inside one. Seeding the nested objects as well gives those
+/// selectors a starting point instead of an empty corpus.
+fn selected(documents: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for (name, body) in documents {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else { continue };
+        let mut parts = Vec::new();
+        nested(&value, &mut parts);
+        for (part, text) in parts.iter().enumerate() {
+            for (index, decodes) in DECODERS.iter().enumerate() {
+                let Ok(selector) = u8::try_from(index) else { break };
+                if decodes(text) && seen.insert((index, text.clone())) {
+                    let mut bytes = Vec::with_capacity(text.len() + 1);
+                    bytes.push(selector);
+                    bytes.extend_from_slice(text.as_bytes());
+                    out.push((format!("{name}.{part}@{index}"), bytes));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `value` and every object below it, pretty-printed the way the examples are.
+fn nested(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            out.push(serde_json::to_string_pretty(value).unwrap_or_default());
+            map.values().for_each(|v| nested(v, out));
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|v| nested(v, out)),
+        _ => {}
+    }
 }
 
 /// The pairwise seeds for the targets that read two documents from one input.

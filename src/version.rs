@@ -176,7 +176,7 @@ ocpi_open_enum! {
         Locations = "locations",
         /// Payment terminals and financial advice confirmations. Sender: PTP.
         ///
-        /// Added to the protocol in OCPI 2.3.0, on the `payments` release branch.
+        /// New in OCPI 2.3.0; part of edition 2. Edition 2's own identifier table omits it.
         Payments = "payments",
         /// Charging sessions. Sender: CPO.
         Sessions = "sessions",
@@ -194,7 +194,7 @@ ocpi_open_enum! {
         /// also absent from that branch's `ModuleID` table. Peers that guessed `bookings`
         /// exist; see [`ModuleId::matches`].
         Booking = "Booking",
-        /// Invoice reconciliation, from the OCPI 2.3.0 `payments` release branch.
+        /// Invoice reconciliation: which CDRs an invoice covers. New in OCPI 2.3.0 core.
         InvoiceReconciliation = "invoicereconciliation",
     }
 }
@@ -254,12 +254,11 @@ impl ModuleId {
         // and under others they do not, so the arms must stay separate.
         #[allow(clippy::match_like_matches_macro)]
         match self {
-            // The two release branches of OCPI 2.3.0, each behind the feature that models it.
+            // Bookings is still a release branch of OCPI 2.3.0, behind the feature that models it.
             Self::Booking => cfg!(feature = "bookings"),
-            Self::Payments => cfg!(feature = "payments"),
-            // Invoice Reconciliation is part of 2.3.0 core, so it needs no feature of its own:
-            // a build with the 2.3.0 model has it.
-            Self::InvoiceReconciliation => cfg!(feature = "v2_3_0"),
+            // Payments and Invoice Reconciliation are part of 2.3.0 edition 2, so they need no
+            // feature of their own: a build with the 2.3.0 model has them.
+            Self::Payments | Self::InvoiceReconciliation => cfg!(feature = "v2_3_0"),
             Self::Custom(_) => false,
             _ => cfg!(any(feature = "v2_3_0", feature = "v2_2_1", feature = "v2_1_1")),
         }
