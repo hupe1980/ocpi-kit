@@ -4,6 +4,60 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] — 2026-12-16
+
+OCPI 2.3.0 edition 2: Payments is core, Invoice Reconciliation works end to end, and every wire
+object is fuzzed.
+
+### Fixed
+
+- `reconcile` negated Credit CDRs, whose amounts are already negative, so a credit inflated the
+  total. Amounts are now added as written.
+- `reconcile` counted a CDR supplied twice twice, and was quadratic. It counts it once, reports it
+  in `duplicate_cdrs`, and is linear; so is the record's duplicate check in `Validate`.
+- `Validate` reports a Credit CDR with a positive `total_cost`.
+- Tariffs receiver `DELETE` answered `405` to this crate's own client.
+- Locations receiver: EVSE and Connector `PATCH`, and Connector `PUT`, answered `405`.
+- A receiver `PUT` whose body named another owner or id than its path was accepted. It is now a
+  `2001`; a difference in case alone is the same object.
+- Dependencies: `serde_json` ≥ 1.0.157 (RUSTSEC-2026-0649, -0650, -0659) in the crate, `xtask` and
+  the fuzz workspace; `serde` ≥ 1.0.230 (1.0.229 is yanked); the fuzz lock is updated (five
+  `rustls` advisories) and checked by `cargo deny` in CI.
+
+### Changed
+
+- **Breaking:** the `payments` feature is removed; Payments and `Tariff.preauthorize_amount` are
+  in `v2_3_0`.
+- **Breaking:** `Reconciliation` is `#[non_exhaustive]`, gains `duplicate_cdrs`, and
+  `is_conclusive` requires no duplicates.
+- **Breaking:** a receiver `PUT` whose body disagrees with its path is a `2001`.
+- OCPI 2.3.0 is pinned to tag `2.3.0-ed2`. Payments corrections the payments branch made after
+  edition 2 was cut are recorded as errata fixed upstream.
+- `MockPeer` serves Invoice Reconciliation; its Sender lists only records the peer issued.
+- The conformance runner also pulls Hub Client Info, Invoice Reconciliation and both Payments
+  collections.
+
+### Added
+
+- Invoice Reconciliation server traits and routes, and client `invoice_reconciliation()` /
+  `invoice_reconciliation_receiver()`.
+- `ocpi reconcile record.json --cdrs cdrs.ndjson --invoiced … --tolerance …`; exits non-zero when
+  the check is incomplete or off. `ocpi pull invoice-reconciliation`; `validate` and `schema` for
+  the record, Terminal and Financial Advice Confirmation.
+- `Reconciliation` implements `Serialize` and `Display`; `difference_from_incl_taxes`.
+- Client `LocationsReceiver::put_connector`; `InMemoryStore::page_where`;
+  `testkit::sample::invoice_reconciliation_record`.
+- `xtask fuzz-targets [--check]`: the `wire` fuzz target decodes all 114 wire objects (was 22) from
+  a list generated from the source; CI fails when it is stale.
+- Guide: [Reconciling an invoice](https://hupe1980.github.io/ocpi-kit/docs/concepts/invoice-reconciliation/).
+
+### Migrating from 0.9.0
+
+- Remove `payments` from your features.
+- Re-run reconciliations that involved a Credit CDR.
+- Match `Reconciliation` with `..`.
+- A push now failing with `2001`: the object's `country_code`, `party_id` and id must match the URL.
+
 ## [0.9.0] — 2026-12-06
 
 A refused identifier says which rule it broke and where, and parsed identifiers load from

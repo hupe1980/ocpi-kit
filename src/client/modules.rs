@@ -519,6 +519,28 @@ impl<'a> LocationsReceiver<'a> {
             .await
     }
 
+    /// `PUT {locations}/{country_code}/{party_id}/{location_id}/{evse_uid}/{connector_id}`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation, transport and OCPI-level errors.
+    pub async fn put_connector(
+        &self,
+        owner: &PartyRef,
+        location_id: &str,
+        evse_uid: &str,
+        connector: &crate::v2_3_0::locations::Connector,
+    ) -> Result<(), OcpiError> {
+        let endpoint = self.0.receiver_endpoint().ok_or_else(|| self.0.missing(InterfaceRole::Receiver))?;
+        self.0
+            .put_bridged(
+                endpoint.location(owner, location_id, Some(evse_uid), Some(connector.id.as_str())),
+                connector,
+                ObjectKind::Connector,
+            )
+            .await
+    }
+
     /// `PATCH {locations}/{country_code}/{party_id}/{location_id}[/{evse_uid}[/{connector_id}]]`.
     ///
     /// This is how an EVSE is retired: *"REMOVED via PATCH status, never DELETE"*.
@@ -906,6 +928,108 @@ impl<'a> TariffsReceiver<'a> {
     }
 }
 
+/// Pulls Invoice Reconciliation Records from the party that issues invoices.
+///
+/// The issuer is the CPO under direct billing and the eMSP under reverse billing; the interface is
+/// the same either way. Records are 2.3.0-only, so this is only offered by a 2.3.0 peer.
+///
+/// Spec: 2.3.0 §mod_invoice_reconciliation_sender_interface
+#[derive(Clone, Debug)]
+pub struct InvoiceReconciliationSender<'a>(ModuleClient<'a>);
+
+impl<'a> InvoiceReconciliationSender<'a> {
+    /// Wraps a module client.
+    #[must_use]
+    pub const fn new(client: ModuleClient<'a>) -> Self {
+        Self(client)
+    }
+
+    /// `GET {invoicereconciliation}` — every record, paginated. `date_from` and `date_to` filter
+    /// on `last_updated`, which is the moment the record was issued.
+    ///
+    /// # Errors
+    ///
+    /// As [`ModuleClient::list`].
+    pub fn list(
+        &self,
+        query: PageQuery,
+    ) -> Result<PageStream<'a, crate::v2_3_0::invoice_reconciliation::InvoiceReconciliationRecord>, OcpiError>
+    {
+        self.0.list(query)
+    }
+}
+
+/// Pushes Invoice Reconciliation Records to the party that receives invoices.
+///
+/// Reconciling a received record against the CDRs it names is local:
+/// [`reconcile`](crate::v2_3_0::invoice_reconciliation::reconcile).
+///
+/// Spec: 2.3.0 §mod_invoice_reconciliation_receiver_interface
+#[derive(Clone, Debug)]
+pub struct InvoiceReconciliationReceiver<'a>(ModuleClient<'a>);
+
+impl<'a> InvoiceReconciliationReceiver<'a> {
+    /// Wraps a module client.
+    #[must_use]
+    pub const fn new(client: ModuleClient<'a>) -> Self {
+        Self(client)
+    }
+
+    /// `GET {invoicereconciliation}/{country_code}/{party_id}/{id}` — what the receiver stored.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport, decoding and OCPI-level errors.
+    pub async fn record(
+        &self,
+        owner: &PartyRef,
+        id: &str,
+    ) -> Result<crate::v2_3_0::invoice_reconciliation::InvoiceReconciliationRecord, OcpiError> {
+        let endpoint = self.0.receiver_endpoint().ok_or_else(|| self.0.missing(InterfaceRole::Receiver))?;
+        self.0.get(endpoint.object(owner, id)).await
+    }
+
+    /// `POST {invoicereconciliation}` — publishes a new record.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation, transport and OCPI-level errors.
+    pub async fn post_record(
+        &self,
+        record: &crate::v2_3_0::invoice_reconciliation::InvoiceReconciliationRecord,
+    ) -> Result<(), OcpiError> {
+        let endpoint = self.0.receiver_endpoint().ok_or_else(|| self.0.missing(InterfaceRole::Receiver))?;
+        check_outgoing(record, self.0.transport.config())?;
+        let request = self.0.request(Method::POST, endpoint.base().clone()).with_body(record)?;
+        self.0.send_ack(&request).await
+    }
+
+    /// `PUT {invoicereconciliation}/{country_code}/{party_id}/{id}` — corrects a record, for
+    /// example when the invoice or its list of CDRs changed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation, transport and OCPI-level errors.
+    pub async fn put_record(
+        &self,
+        record: &crate::v2_3_0::invoice_reconciliation::InvoiceReconciliationRecord,
+    ) -> Result<(), OcpiError> {
+        let endpoint = self.0.receiver_endpoint().ok_or_else(|| self.0.missing(InterfaceRole::Receiver))?;
+        self.0.put(endpoint.object(&record.owner_party(), record.id.as_str()), record).await
+    }
+
+    /// `DELETE {invoicereconciliation}/{country_code}/{party_id}/{id}` — withdraws a record that
+    /// was itself an error.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport and OCPI-level errors.
+    pub async fn delete_record(&self, owner: &PartyRef, id: &str) -> Result<(), OcpiError> {
+        let endpoint = self.0.receiver_endpoint().ok_or_else(|| self.0.missing(InterfaceRole::Receiver))?;
+        self.0.delete(endpoint.object(owner, id)).await
+    }
+}
+
 /// Pushes Tokens to a CPO.
 ///
 /// Spec: 2.3.0 §mod_tokens_cpo_interface
@@ -1167,13 +1291,10 @@ impl<'a> HubClientInfoClient<'a> {
 /// [`SenderEndpoint::payments_terminals`](crate::transport::SenderEndpoint::payments_terminals)
 /// for how the module's two endpoint URLs are resolved from one discovered `payments` endpoint.
 ///
-/// Spec: 2.3.0 payments branch §mod_payments_payments_module
-#[cfg(feature = "payments")]
-#[cfg_attr(docsrs, doc(cfg(feature = "payments")))]
+/// Spec: 2.3.0 §mod_payments_payments_module
 #[derive(Clone, Debug)]
 pub struct PaymentsClient<'a>(ModuleClient<'a>);
 
-#[cfg(feature = "payments")]
 impl<'a> PaymentsClient<'a> {
     /// Wraps a module client.
     #[must_use]
@@ -1469,6 +1590,18 @@ impl<'a> PeerSession<'a> {
         TariffsReceiver::new(self.module(ModuleId::Tariffs))
     }
 
+    /// Pulls Invoice Reconciliation Records from the party that issues invoices.
+    #[must_use]
+    pub fn invoice_reconciliation(&self) -> InvoiceReconciliationSender<'a> {
+        InvoiceReconciliationSender::new(self.module(ModuleId::InvoiceReconciliation))
+    }
+
+    /// Pushes Invoice Reconciliation Records to the party that receives invoices.
+    #[must_use]
+    pub fn invoice_reconciliation_receiver(&self) -> InvoiceReconciliationReceiver<'a> {
+        InvoiceReconciliationReceiver::new(self.module(ModuleId::InvoiceReconciliation))
+    }
+
     /// The Commands client.
     #[must_use]
     pub fn commands(&self) -> CommandsClient<'a> {
@@ -1488,8 +1621,6 @@ impl<'a> PeerSession<'a> {
     }
 
     /// The Payments client.
-    #[cfg(feature = "payments")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "payments")))]
     #[must_use]
     pub fn payments(&self) -> PaymentsClient<'a> {
         PaymentsClient::new(self.module(ModuleId::Payments))

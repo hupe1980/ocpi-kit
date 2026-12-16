@@ -6,6 +6,7 @@
 //! ocpi pull locations https://… --token … --limit 50
 //! ocpi pull payment-terminals https://… --token …
 //! ocpi price cdr.json --tariff tariff.json --time-zone Europe/Berlin
+//! ocpi reconcile record.json --cdrs cdrs.ndjson --invoiced 1234.56   # does the invoice add up?
 //! ocpi lint tariff.json                                 # legal, and still wrong
 //! ocpi lint --profile ocpi3 tariff.json                 # …and what OCPI 3.0 drops
 //! ocpi convert location.json --from 2.2.1 --to 2.3.0   # with a loss report
@@ -121,6 +122,23 @@ enum Command {
         #[arg(long)]
         no_step_size: bool,
         /// Print the breakdown as JSON rather than as a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add up the CDRs an Invoice Reconciliation Record names, and compare with the invoice.
+    Reconcile {
+        /// An Invoice Reconciliation Record, as JSON.
+        record: PathBuf,
+        /// The CDRs: a JSON array, or one CDR per line as `ocpi pull cdrs` prints them.
+        #[arg(long)]
+        cdrs: PathBuf,
+        /// The invoiced amount including taxes, to compare the CDR total with.
+        #[arg(long)]
+        invoiced: Option<String>,
+        /// The largest difference to accept, e.g. `0.02` for per-line rounding on an e-invoice.
+        #[arg(long, default_value = "0")]
+        tolerance: String,
+        /// Print the result as JSON rather than as a report.
         #[arg(long)]
         json: bool,
     },
@@ -247,6 +265,12 @@ enum ObjectKind {
     Token,
     Credentials,
     VersionDetails,
+    /// 2.3.0 only.
+    InvoiceReconciliationRecord,
+    /// 2.3.0 only.
+    Terminal,
+    /// 2.3.0 only.
+    FinancialAdviceConfirmation,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -269,6 +293,7 @@ enum PullModule {
     Tariffs,
     Tokens,
     HubClientInfo,
+    InvoiceReconciliation,
     /// The Payments module's terminals list.
     PaymentTerminals,
     /// The Payments module's financial advice confirmations list.
@@ -284,6 +309,7 @@ impl PullModule {
             Self::Tariffs => ModuleId::Tariffs,
             Self::Tokens => ModuleId::Tokens,
             Self::HubClientInfo => ModuleId::HubClientInfo,
+            Self::InvoiceReconciliation => ModuleId::InvoiceReconciliation,
             Self::PaymentTerminals | Self::FinancialAdviceConfirmations => ModuleId::Payments,
         }
     }
@@ -321,6 +347,9 @@ fn run(cli: Cli) -> Fallible {
         Command::Validate { file, object, version } => validate(&file, object, version),
         Command::Price { cdr, tariffs, time_zone, no_step_size, json } => {
             price(&cdr, &tariffs, &time_zone, no_step_size, json)
+        }
+        Command::Reconcile { record, cdrs, invoiced, tolerance, json } => {
+            reconcile(&record, &cdrs, invoiced.as_deref(), &tolerance, json)
         }
         Command::Lint { tariff, profile, json } => lint(&tariff, profile, json),
         Command::Convert { file, object, from, to } => convert(&file, object, from, to),
@@ -380,6 +409,21 @@ fn validate(path: &std::path::Path, object: ObjectKind, version: SupportedVersio
         }
         (SupportedVersion::V2_3_0, ObjectKind::VersionDetails) => {
             check!(&json, v2_3_0::versions::VersionDetails)
+        }
+        (SupportedVersion::V2_3_0, ObjectKind::InvoiceReconciliationRecord) => {
+            check!(&json, v2_3_0::invoice_reconciliation::InvoiceReconciliationRecord)
+        }
+        (SupportedVersion::V2_3_0, ObjectKind::Terminal) => check!(&json, v2_3_0::payments::Terminal),
+        (SupportedVersion::V2_3_0, ObjectKind::FinancialAdviceConfirmation) => {
+            check!(&json, v2_3_0::payments::FinancialAdviceConfirmation)
+        }
+        (
+            _,
+            ObjectKind::InvoiceReconciliationRecord
+            | ObjectKind::Terminal
+            | ObjectKind::FinancialAdviceConfirmation,
+        ) => {
+            return Err(only_in_2_3_0(object));
         }
 
         (SupportedVersion::V2_2_1, ObjectKind::Location) => check!(&json, v2_2_1::locations::Location),
@@ -470,6 +514,63 @@ fn price(
     // Periods span a price change can total correctly by luck and still be malformed.
     if !check.agrees() || breakdown.needs_review() {
         return Err(Box::new(PricingDisagreement));
+    }
+    Ok(())
+}
+
+/// The error for an object a version does not define.
+fn only_in_2_3_0(object: ObjectKind) -> Box<dyn std::error::Error> {
+    format!("{object:?} exists only in OCPI 2.3.0; pass --version 2.3.0").into()
+}
+
+/// `ocpi reconcile` — the CDRs a record names, added up, against the invoice.
+fn reconcile(
+    record_path: &std::path::Path,
+    cdrs_path: &std::path::Path,
+    invoiced: Option<&str>,
+    tolerance: &str,
+    as_json: bool,
+) -> Fallible {
+    use ocpi_kit::types::Number;
+    use ocpi_kit::v2_3_0::cdrs::Cdr;
+    use ocpi_kit::v2_3_0::invoice_reconciliation::{InvoiceReconciliationRecord, reconcile};
+
+    let record: InvoiceReconciliationRecord = serde_json::from_str(&read(record_path)?)?;
+    let text = read(cdrs_path)?;
+    // A JSON array, or the one-object-per-line output of `ocpi pull cdrs`.
+    let cdrs: Vec<Cdr> = if text.trim_start().starts_with('[') {
+        serde_json::from_str(&text)?
+    } else {
+        text.lines()
+            .enumerate()
+            .filter(|(_, line)| !line.trim().is_empty())
+            .map(|(i, line)| serde_json::from_str(line).map_err(|e| format!("line {}: {e}", i + 1)))
+            .collect::<Result<_, _>>()?
+    };
+    let tolerance: Number = tolerance.parse()?;
+    let invoiced: Option<Number> = invoiced.map(str::parse).transpose()?;
+
+    let result = reconcile(&record, &cdrs);
+    let difference = invoiced.map(|amount| result.difference_from_incl_taxes(amount));
+
+    if as_json {
+        let mut value = serde_json::to_value(&result)?;
+        if let Some(difference) = difference {
+            value["difference_incl_taxes"] = serde_json::to_value(difference)?;
+        }
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!("{result}");
+        if let Some(difference) = difference {
+            println!("invoiced minus CDRs (incl. taxes): {difference}");
+        }
+    }
+
+    if !result.is_conclusive() {
+        return Err("the check is not conclusive; see above".into());
+    }
+    if difference.is_some_and(|d| d.abs() > tolerance) {
+        return Err(format!("the invoice differs from its CDRs by more than {tolerance}").into());
     }
     Ok(())
 }
@@ -623,6 +724,19 @@ fn schema(object: ObjectKind, version: SupportedVersion) -> Fallible {
         (SupportedVersion::V2_3_0, ObjectKind::VersionDetails) => {
             emit!(v2_3_0::versions::VersionDetails)
         }
+        (SupportedVersion::V2_3_0, ObjectKind::InvoiceReconciliationRecord) => {
+            emit!(v2_3_0::invoice_reconciliation::InvoiceReconciliationRecord)
+        }
+        (SupportedVersion::V2_3_0, ObjectKind::Terminal) => emit!(v2_3_0::payments::Terminal),
+        (SupportedVersion::V2_3_0, ObjectKind::FinancialAdviceConfirmation) => {
+            emit!(v2_3_0::payments::FinancialAdviceConfirmation)
+        }
+        (
+            _,
+            ObjectKind::InvoiceReconciliationRecord
+            | ObjectKind::Terminal
+            | ObjectKind::FinancialAdviceConfirmation,
+        ) => Err(only_in_2_3_0(object)),
         (SupportedVersion::V2_2_1, ObjectKind::Location) => emit!(v2_2_1::locations::Location),
         (SupportedVersion::V2_2_1, ObjectKind::Evse) => emit!(v2_2_1::locations::Evse),
         (SupportedVersion::V2_2_1, ObjectKind::Connector) => emit!(v2_2_1::locations::Connector),

@@ -21,7 +21,8 @@ $ cat location.json | ocpi validate --as location -
 
 Reports every violation with a JSON Pointer, so the output pastes straight into a support ticket.
 `--as` accepts `location`, `evse`, `connector`, `session`, `cdr`, `tariff`, `token`,
-`credentials` and `version-details`; `--version` accepts `2.1.1`, `2.2.1` and `2.3.0`.
+`credentials` and `version-details`, and for 2.3.0 also `invoice-reconciliation-record`,
+`terminal` and `financial-advice-confirmation`; `--version` accepts `2.1.1`, `2.2.1` and `2.3.0`.
 
 ## `versions` — what does this peer speak?
 
@@ -47,10 +48,8 @@ line, so the output pipes into `jq`. `--since` filters by `date_from`, `--limit`
 `--max` stops early, and `--from NL/TNM` sets the party sent in the `OCPI-from-*` headers.
 
 Modules: `locations`, `sessions`, `cdrs`, `tariffs`, `tokens`, `hub-client-info`,
-`payment-terminals` and `financial-advice-confirmations`. The last two are the Payments module's
-two list endpoints — it declares one `ModuleID` and then addresses both through separate endpoint
-URLs, which version discovery cannot express, so which of the two you want has to be said here.
-See [Spec errata](@/docs/reference/errata.md).
+`invoice-reconciliation`, `payment-terminals` and `financial-advice-confirmations`. The last two
+are the two collections under the one `payments` endpoint a peer advertises.
 
 ## `price` — what should this session have cost?
 
@@ -68,6 +67,27 @@ measured quantities exactly, as OCPI 3.0 will.
 something a person has to read. A note is enough on its own: a CDR whose Charging Periods span a
 price change can total correctly by luck and still be malformed, and the breakdown says which
 period and which dimension. See [Tariffs](@/docs/layers/tariffs.md).
+
+## `reconcile` — does the invoice add up?
+
+```console
+$ ocpi pull cdrs https://cpo.example.com/ocpi/versions --since 2026-11-01T00:00:00Z > cdrs.ndjson
+$ ocpi reconcile record.json --cdrs cdrs.ndjson --invoiced 1234.56 --tolerance 0.05
+invoice INV-2026-11 (EUR)
+  total excl. taxes  1020.30
+  total incl. taxes  1234.56
+conclusive
+invoiced minus CDRs (incl. taxes): 0.00
+```
+
+Adds up the CDRs an Invoice Reconciliation Record names — credits with the sign they carry, each
+CDR once — and compares the total with the invoiced amount. `--cdrs` takes a JSON array or the
+one-per-line output of `pull`. `--tolerance` allows for an invoice's per-line rounding; `--json`
+prints the result for a pipeline.
+
+**It exits non-zero** when a named CDR is missing, one was supplied twice, the currencies differ,
+or the invoice is off by more than the tolerance. See
+[Reconciling an invoice](@/docs/concepts/invoice-reconciliation.md).
 
 ## `lint` — is this Tariff what its author meant?
 
@@ -125,7 +145,8 @@ suite holds to this crate's own [conformance runner](@/docs/layers/conformance.m
 `--version 2.2.1` serves 2.2.1 bytes from the same handlers —
 [one model, every version](@/docs/concepts/versions.md).
 
-It mounts the five object modules on both interfaces plus `credentials`. Commands, Charging
+It mounts the six object modules — Invoice Reconciliation among them — on both interfaces plus
+`credentials`. Commands, Charging
 Profiles and Payments are deliberately absent; version discovery advertises exactly what is
 mounted.
 

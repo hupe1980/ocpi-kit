@@ -26,6 +26,9 @@
 //! `2004 Unknown Token` code, the PATCH rule. The test suite points
 //! [`Conformance`](crate::client::Conformance) at it and requires a clean report.
 //!
+//! It serves Locations, Sessions, CDRs, Tariffs, Tokens and Invoice Reconciliation, both
+//! interfaces of each.
+//!
 //! It is **not** a charge point. Commands, Charging Profiles and Payments are deliberately not
 //! mounted: a mock that answered `ACCEPTED` and never called the `response_url` back would teach a
 //! client the wrong lesson, and one that did call back would need a Charge Point to have an
@@ -34,9 +37,10 @@
 use std::sync::Arc;
 
 use crate::server::{
-    CdrsReceiver, CdrsSender, Created, CredentialsHandler, Handled, InMemoryTokenStore, LocationsReceiver,
-    LocationsSender, OcpiRouter, RequestContext, SessionsReceiver, SessionsSender, TariffsReceiver,
-    TariffsSender, TokensReceiver, TokensSender,
+    CdrsReceiver, CdrsSender, Created, CredentialsHandler, Handled, InMemoryTokenStore,
+    InvoiceReconciliationReceiver, InvoiceReconciliationSender, LocationsReceiver, LocationsSender,
+    OcpiRouter, RequestContext, SessionsReceiver, SessionsSender, TariffsReceiver, TariffsSender,
+    TokensReceiver, TokensSender,
 };
 use crate::testkit;
 use crate::transport::{OcpiError, Page, PageQuery, Patch, StatusCode};
@@ -44,13 +48,17 @@ use crate::types::{PartyRef, Url};
 use crate::v2_3_0::cdrs::Cdr;
 use crate::v2_3_0::credentials::Credentials;
 use crate::v2_3_0::credentials::PartyRole;
+use crate::v2_3_0::invoice_reconciliation::InvoiceReconciliationRecord;
 use crate::v2_3_0::locations::{Connector, Evse, Location};
 use crate::v2_3_0::sessions::{ChargingPreferences, ChargingPreferencesResponse, Session};
 use crate::v2_3_0::tariffs::Tariff;
 use crate::v2_3_0::tokens::{AllowedType, AuthorizationInfo, LocationReferences, Token, TokenType};
 use crate::v2_3_0::types::Role;
 
-use super::stores::{InMemoryCdrs, InMemoryLocations, InMemorySessions, InMemoryTariffs, InMemoryTokens};
+use super::stores::{
+    InMemoryCdrs, InMemoryInvoiceReconciliation, InMemoryLocations, InMemorySessions, InMemoryTariffs,
+    InMemoryTokens, record_key,
+};
 
 /// A conformant OCPI party, held in memory.
 ///
@@ -75,6 +83,11 @@ pub struct MockPeerStores {
     pub tariffs: InMemoryTariffs,
     /// The Tokens this peer serves, and authorizes against.
     pub tokens: InMemoryTokens,
+    /// The Invoice Reconciliation Records this peer issued, and the ones partners pushed to it.
+    ///
+    /// Its own are listed to whoever asks; a partner's are never listed back out, so one partner
+    /// cannot read what another invoiced.
+    pub invoice_reconciliation: InMemoryInvoiceReconciliation,
     base: Url,
     party: PartyRef,
     role: Role,
@@ -100,6 +113,7 @@ impl MockPeer {
             cdrs: InMemoryCdrs::new(),
             tariffs: InMemoryTariffs::new(),
             tokens: InMemoryTokens::new(),
+            invoice_reconciliation: InMemoryInvoiceReconciliation::new(),
         }))
     }
 
@@ -127,6 +141,11 @@ impl MockPeer {
         self.cdrs.put(testkit::sample::cdr("CDR1").expect("a valid sample CDR"));
         self.tariffs.put(testkit::sample::tariff("T1", "0.25").expect("a valid sample Tariff"));
         self.tokens.put(testkit::sample::token("012345678").expect("a valid sample Token"));
+        let mut record = testkit::sample::invoice_reconciliation_record("IR1", "INV-2024-001", &["CDR1"])
+            .expect("a valid sample Invoice Reconciliation Record");
+        record.country_code = self.party.country_code.clone();
+        record.party_id = self.party.party_id.clone();
+        self.invoice_reconciliation.put(record);
         self
     }
 
@@ -174,6 +193,8 @@ impl MockPeer {
             .tariffs_receiver(self.clone())
             .tokens_sender(self.clone())
             .tokens_receiver(self.clone())
+            .invoice_reconciliation_sender(self.clone())
+            .invoice_reconciliation_receiver(self.clone())
     }
 
     fn endpoint(&self, module: &str) -> Url {
@@ -463,6 +484,64 @@ impl TokensReceiver for MockPeer {
         let current = self.tokens.get(&token_uid).ok_or_else(|| missing("Token", &token_uid))?;
         self.tokens.put(patch.apply(&current)?);
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Invoice Reconciliation
+// ---------------------------------------------------------------------------------------------
+
+impl InvoiceReconciliationSender for MockPeer {
+    async fn list(&self, query: PageQuery, _c: RequestContext) -> Handled<Page<InvoiceReconciliationRecord>> {
+        // Only the records this peer issued. Records a partner pushed here are that partner's
+        // invoices to us; listing them to every other partner would leak one roaming
+        // relationship's billing to the next.
+        let own = self.party.clone();
+        Ok(self
+            .invoice_reconciliation
+            .page_where(&query, &self.endpoint("invoicereconciliation"), |r| r.owner_party() == own))
+    }
+}
+
+impl InvoiceReconciliationReceiver for MockPeer {
+    async fn record(
+        &self,
+        owner: PartyRef,
+        id: String,
+        _c: RequestContext,
+    ) -> Handled<InvoiceReconciliationRecord> {
+        self.invoice_reconciliation
+            .get(&record_key(&owner, &id))
+            .ok_or_else(|| missing("Invoice Reconciliation Record", &id))
+    }
+
+    async fn post_record(&self, record: InvoiceReconciliationRecord, _c: RequestContext) -> Handled<Created> {
+        // POST creates; a second POST of the same record is the sender's mistake, and the
+        // correction it meant to send is a PUT.
+        if self.invoice_reconciliation.get(&record_key(&record.owner_party(), record.id.as_str())).is_some() {
+            return Err(OcpiError::Remote {
+                status_code: StatusCode::INVALID_PARAMETERS,
+                status_message: Some(format!("Invoice Reconciliation Record {} already exists", record.id)),
+            });
+        }
+        Ok(Created::from(self.invoice_reconciliation.put(record)))
+    }
+
+    async fn put_record(
+        &self,
+        _o: PartyRef,
+        record: InvoiceReconciliationRecord,
+        _c: RequestContext,
+    ) -> Handled<Created> {
+        Ok(Created::from(self.invoice_reconciliation.put(record)))
+    }
+
+    async fn delete_record(&self, owner: PartyRef, id: String, _c: RequestContext) -> Handled<()> {
+        if self.invoice_reconciliation.remove(&record_key(&owner, &id)) {
+            Ok(())
+        } else {
+            Err(missing("Invoice Reconciliation Record", &id))
+        }
     }
 }
 

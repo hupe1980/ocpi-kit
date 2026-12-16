@@ -31,8 +31,17 @@ use crate::Failure;
 /// what a discovered endpoint looks like.
 const BASE: &str = "https://example.com/ocpi/2.3.0/x";
 
+/// A peer that advertised edition 2's `{payments_terminals_endpoint_url}` as its `payments` URL.
+const TERMINALS: &str = "https://example.com/ocpi/2.3.0/payments/terminals";
+
+/// The same for `{payments_financial_advice_confirmation_endpoint_url}`.
+const CONFIRMATIONS: &str = "https://example.com/ocpi/2.3.0/payments/financial-advice-confirmations";
+
 /// One documented URL structure, and the builder that is supposed to produce it.
 struct Case {
+    /// The URL the structure's `{…_endpoint_url}` stands for, when it is not [`BASE`] — that is,
+    /// when the specification's variable names a collection below the discovered endpoint.
+    base: Option<&'static str>,
     /// Directory under the spec checkout ([`crate::spec_dir`]).
     release: &'static str,
     /// The chapter the structure appears in.
@@ -46,10 +55,6 @@ struct Case {
     built: fn(&Url) -> Url,
 }
 
-fn base() -> Url {
-    Url::new(BASE).expect("a valid base URL")
-}
-
 fn party() -> PartyRef {
     PartyRef::new("NL", "TNM").expect("a valid party")
 }
@@ -58,6 +63,7 @@ fn party() -> PartyRef {
 const CASES: &[Case] = &[
     // --- Locations ---------------------------------------------------------------------------
     Case {
+        base: None,
         release: "ocpi-2.3.0",
         file: "mod_locations.asciidoc",
         pattern: "{locations_endpoint_url}?[date_from={date_from}]&amp;[date_to={date_to}]&amp;[offset={offset}]&amp;[limit={limit}]",
@@ -67,6 +73,7 @@ const CASES: &[Case] = &[
         },
     },
     Case {
+        base: None,
         release: "ocpi-2.3.0",
         file: "mod_locations.asciidoc",
         pattern: "{locations_endpoint_url}/{location_id}[/{evse_uid}][/{connector_id}]",
@@ -74,6 +81,7 @@ const CASES: &[Case] = &[
         built: |base| SenderEndpoint::new(base.clone()).location("LOC1", Some("3256"), Some("1")),
     },
     Case {
+        base: None,
         release: "ocpi-2.3.0",
         file: "mod_locations.asciidoc",
         pattern: "{locations_endpoint_url}/{location_id}[/{evse_uid}][/{connector_id}]",
@@ -81,6 +89,7 @@ const CASES: &[Case] = &[
         built: |base| SenderEndpoint::new(base.clone()).location("LOC1", None, None),
     },
     Case {
+        base: None,
         release: "ocpi-2.3.0",
         file: "mod_locations.asciidoc",
         pattern: "{locations_endpoint_url}/{country_code}/{party_id}/{location_id}[/{evse_uid}][/{connector_id}]",
@@ -89,6 +98,7 @@ const CASES: &[Case] = &[
     },
     // --- Sessions ----------------------------------------------------------------------------
     Case {
+        base: None,
         release: "ocpi-2.3.0",
         file: "mod_sessions.asciidoc",
         pattern: "{sessions_endpoint_url}/{session_id}/charging_preferences",
@@ -96,6 +106,7 @@ const CASES: &[Case] = &[
         built: |base| SenderEndpoint::new(base.clone()).charging_preferences("101"),
     },
     Case {
+        base: None,
         release: "ocpi-2.3.0",
         file: "mod_sessions.asciidoc",
         pattern: "{sessions_endpoint_url}/{country_code}/{party_id}/{session_id}",
@@ -104,6 +115,7 @@ const CASES: &[Case] = &[
     },
     // --- CDRs --------------------------------------------------------------------------------
     Case {
+        base: None,
         release: "ocpi-2.3.0",
         file: "mod_cdrs.asciidoc",
         pattern: "{cdr_endpoint_url}?[date_from={date_from}]&amp;[date_to={date_to}]&amp;[offset={offset}]&amp;[limit={limit}]",
@@ -114,6 +126,7 @@ const CASES: &[Case] = &[
     },
     // --- Tariffs -----------------------------------------------------------------------------
     Case {
+        base: None,
         release: "ocpi-2.3.0",
         file: "mod_tariffs.asciidoc",
         pattern: "{tariffs_endpoint_url}/{country_code}/{party_id}/{tariff_id}",
@@ -122,6 +135,7 @@ const CASES: &[Case] = &[
     },
     // --- Tokens ------------------------------------------------------------------------------
     Case {
+        base: None,
         release: "ocpi-2.3.0",
         file: "mod_tokens.asciidoc",
         pattern: "{token_endpoint_url}/{country_code}/{party_id}/{token_uid}[?type={type}]",
@@ -129,6 +143,7 @@ const CASES: &[Case] = &[
         built: |base| ReceiverEndpoint::new(base.clone()).token(&party(), "012345678", Some("RFID")),
     },
     Case {
+        base: None,
         release: "ocpi-2.3.0",
         file: "mod_tokens.asciidoc",
         // Written with no separator between the endpoint URL and the id — see the report.
@@ -138,6 +153,7 @@ const CASES: &[Case] = &[
     },
     // --- Commands ----------------------------------------------------------------------------
     Case {
+        base: None,
         release: "ocpi-2.3.0",
         file: "mod_commands.asciidoc",
         pattern: "{commands_endpoint_url}{command}",
@@ -146,6 +162,7 @@ const CASES: &[Case] = &[
     },
     // --- Charging Profiles -------------------------------------------------------------------
     Case {
+        base: None,
         release: "ocpi-2.3.0",
         file: "mod_charging_profiles.asciidoc",
         pattern: "{chargingprofiles_endpoint_url}{session_id}",
@@ -154,41 +171,59 @@ const CASES: &[Case] = &[
     },
     // --- Payments ------------------------------------------------------------------------------
     //
-    // Both collections are fixed sub-paths of the one discovered `payments` endpoint — normative
-    // since the payments branch's 2026 correction, and this crate's reading before it. Every case
-    // builds from the discovered base, so the derivation itself is what is compared.
+    // Edition 2 writes the two collections through two variables of their own,
+    // `{payments_terminals_endpoint_url}` and `{payments_financial_advice_confirmation_endpoint_url}`,
+    // under one module identifier — which version discovery cannot express. This crate reads them
+    // as fixed sub-paths of the one discovered `payments` endpoint (the payments branch's
+    // correction), and a peer that advertised the collection itself still resolves. So each case
+    // starts from a URL that already *is* the collection, and the builder must not extend it.
     Case {
-        release: "ocpi-2.3.0-payments",
+        base: Some(TERMINALS),
+        release: "ocpi-2.3.0",
         file: "mod_payments.asciidoc",
-        pattern: "{payments_endpoint_url}/terminals/{terminal_id}/deactivate",
+        pattern: "{payments_terminals_endpoint_url}/{terminal_id}/deactivate",
         params: &[("terminal_id", "TERM-042")],
         built: |base| SenderEndpoint::new(base.clone()).payments_terminals().terminal_deactivate("TERM-042"),
     },
     Case {
-        release: "ocpi-2.3.0-payments",
+        base: Some(TERMINALS),
+        release: "ocpi-2.3.0",
         file: "mod_payments.asciidoc",
-        pattern: "{payments_endpoint_url}/terminals/activate",
+        pattern: "{payments_terminals_endpoint_url}/activate",
         params: &[],
         built: |base| SenderEndpoint::new(base.clone()).payments_terminals().terminal_activate(),
     },
     Case {
-        release: "ocpi-2.3.0-payments",
+        base: Some(TERMINALS),
+        release: "ocpi-2.3.0",
         file: "mod_payments.asciidoc",
-        pattern: "{payments_endpoint_url}/terminals?[date_from={date_from}]&amp;[date_to={date_to}]&amp;[offset={offset}]&amp;[limit={limit}]",
+        pattern: "{payments_terminals_endpoint_url}?[date_from={date_from}]&amp;[date_to={date_to}]&amp;[offset={offset}]&amp;[limit={limit}]",
         params: &[("limit", "25")],
         built: |base| {
             SenderEndpoint::new(base.clone()).payments_terminals().list(&PageQuery::new().with_limit(25))
         },
     },
     Case {
-        release: "ocpi-2.3.0-payments",
+        base: Some(CONFIRMATIONS),
+        release: "ocpi-2.3.0",
         file: "mod_payments.asciidoc",
-        pattern: "{payments_endpoint_url}/financial-advice-confirmations?[date_from={date_from}]&amp;[date_to={date_to}]&amp;[offset={offset}]&amp;[limit={limit}]",
+        pattern: "{payments_financial_advice_confirmation_endpoint_url}?[date_from={date_from}]&amp;[date_to={date_to}]&amp;[offset={offset}]&amp;[limit={limit}]",
         params: &[("limit", "25")],
         built: |base| {
             SenderEndpoint::new(base.clone())
                 .payments_financial_advice_confirmations()
                 .list(&PageQuery::new().with_limit(25))
+        },
+    },
+    // --- Invoice Reconciliation --------------------------------------------------------------
+    Case {
+        base: None,
+        release: "ocpi-2.3.0",
+        file: "mod_invoice_reconciliation.asciidoc",
+        pattern: "{invoice_reconciliation_endpoint_url}?[date_from={date_from}]&amp;[date_to={date_to}]&amp;[offset={offset}]&amp;[limit={limit}]",
+        params: &[("offset", "50"), ("limit", "100")],
+        built: |base| {
+            SenderEndpoint::new(base.clone()).list(&PageQuery::new().with_offset(50).with_limit(100))
         },
     },
 ];
@@ -208,7 +243,6 @@ pub fn report(root: &Path, check: bool) -> Result<bool, Failure> {
         .into());
     }
 
-    let base = base();
     let mut clean = true;
     let mut checked = 0usize;
     for case in CASES {
@@ -224,8 +258,9 @@ pub fn report(root: &Path, check: bool) -> Result<bool, Failure> {
         }
 
         // Half two: the builder produces what the structure describes.
-        let expected = expand(case.pattern, case.params, BASE);
-        let actual = (case.built)(&base);
+        let base_text = case.base.unwrap_or(BASE);
+        let expected = expand(case.pattern, case.params, base_text);
+        let actual = (case.built)(&Url::new(base_text).expect("a valid base URL"));
         if actual.as_str() == expected {
             checked += 1;
             println!("[+] {}", trim_base(actual.as_str()));

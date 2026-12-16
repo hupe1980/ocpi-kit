@@ -26,7 +26,6 @@ const SOURCES: &[(&str, &str, &str)] = &[
     ("ocpi-2.2.1", "v2_2_1", "2.2.1"),
     ("ocpi-2.1.1", "v2_1_1", "2.1.1"),
     ("ocpi-2.3.0-bookings", "v2_3_0", "2.3.0 bookings branch"),
-    ("ocpi-2.3.0-payments", "v2_3_0", "2.3.0 payments branch"),
 ];
 
 /// The crate's semantic types, and the spec type each one is exactly.

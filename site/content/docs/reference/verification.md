@@ -11,11 +11,11 @@ time. Each technique below catches a class of problem the others cannot.
 
 The OCPI sources are CC BY-ND 4.0, so the repository does not vendor them. It commits
 `spec-sources.toml`, naming each release, branch and **commit**, and `spec-sources.lock`, a SHA-256
-of all 479 files the censuses read.
+of all 392 files the censuses read.
 
 ```console
 $ cargo run -p xtask -- spec-sync --fetch    # materialise exactly those commits
-$ cargo run -p xtask -- spec-sync --check    # 479 files match the lock exactly
+$ cargo run -p xtask -- spec-sync --check    # 392 files match the lock exactly
 $ cargo run -p xtask -- spec-sync --latest   # has upstream edited a released branch?
 ```
 
@@ -30,11 +30,10 @@ tables out of the AsciiDoc and the field lists out of the Rust source, per relea
 anything missing, extra or renamed.
 
 ```text
-=== OCPI 2.3.0 ===                 58 object(s) match exactly
+=== OCPI 2.3.0 ===                 60 object(s) match exactly
 === OCPI 2.2.1 ===                 53 object(s) match exactly
 === OCPI 2.1.1 ===                 33 object(s) match exactly
 === OCPI 2.3.0 bookings branch === 70 object(s) match exactly
-=== OCPI 2.3.0 payments branch === 60 object(s) match exactly
 ```
 
 A field one release adds to an object another release also defines is declared in the tool's
@@ -46,11 +45,10 @@ A field one release adds to an object another release also defines is declared i
 of every enum, against the tables that define them.
 
 ```text
-=== OCPI 2.3.0 enums ===   33 enum(s) match exactly
+=== OCPI 2.3.0 enums ===   35 enum(s) match exactly
 === OCPI 2.2.1 enums ===   31
 === OCPI 2.1.1 enums ===   20
 === bookings branch ===    38
-=== payments branch ===    35
 ```
 
 A missing enum value stops a conformant peer's object decoding on a closed enum; on an open one
@@ -63,11 +61,10 @@ fixture round-trip finds neither unless the specification ships an example using
 the cardinality marker and the declared length.
 
 ```text
-=== OCPI 2.3.0 field shapes ===   286 field(s) match
+=== OCPI 2.3.0 field shapes ===   310 field(s) match
 === OCPI 2.2.1 field shapes ===   249
 === OCPI 2.1.1 field shapes ===   145
 === bookings branch ===           377
-=== payments branch ===           310
 ```
 
 A field the table marks `?` and the crate makes required rejects a conformant peer's object; one
@@ -77,17 +74,16 @@ to send it.
 
 ## Round-trip of every example the specification ships
 
-`tests/fixtures.rs` decodes each of the 279 JSON examples into the type the specification says it
+`tests/fixtures.rs` decodes each of the 218 JSON examples into the type the specification says it
 is, validates it, re-encodes it, and asserts *canonical* equality with the source — same keys,
 same values, with only key order and number formatting normalised.
 
 | Corpus | Examples |
 |---|---|
-| 2.3.0 core | 61 |
+| 2.3.0 edition 2 (core and Payments) | 72 |
 | 2.2.1 | 59 |
 | 2.1.1 | 18 (extracted from the inline Markdown) |
 | 2.3.0 bookings branch | 69 |
-| 2.3.0 payments branch | 72 |
 
 Every file must have a recorded expectation, so a newly synced example cannot pass unexamined:
 
@@ -249,8 +245,16 @@ headers and the eMAID and EVSE ID parsers. `pricing` decodes a CDR and a Tariff 
 prices one against the other, and **asserts the breakdown's own invariant** — the tax lines account
 for exactly the difference between the two totals — on every input that gets that far.
 
+**`wire` is generated, not listed.** It decodes every object in the model — 114 of them, every
+non-generic `pub struct` that derives `Deserialize` in every version — from a list that
+`cargo run -p xtask -- fuzz-targets` writes from the source. CI runs it with `--check`, so an
+object added to the model and not to the list fails the build: a decoder that reads a peer's bytes
+in production cannot go unfuzzed. The first byte of an input selects the object, so each input
+exercises one decoder and the fuzzer's coverage feedback is about that one; the seeder tags every
+example, and every object nested in one, with the byte of each object it decodes as.
+
 ```console
-$ cargo run -p xtask -- fuzz-corpus     # seed from the 279 examples
+$ cargo run -p xtask -- fuzz-corpus     # seed from the 218 examples
 $ cd fuzz && cargo +nightly fuzz run pricing -- -max_total_time=300
 ```
 

@@ -6,8 +6,12 @@
 //! confirmations back so a CDR can be reconciled against what was actually captured at the
 //! payment service provider.
 //!
-//! Both collections hang off the one advertised endpoint: `{payments_endpoint_url}/terminals`
-//! and `{payments_endpoint_url}/financial-advice-confirmations`.
+//! Part of 2.3.0 since edition 2, the text sent to CEN-CENELEC. Edition 2 addresses the two
+//! collections through two endpoint variables under one module identifier, which version
+//! discovery cannot express; this crate reads them, as the payments branch's correction does, as
+//! fixed sub-paths of the one advertised endpoint — `{payments_endpoint_url}/terminals` and
+//! `{payments_endpoint_url}/financial-advice-confirmations` — and a peer that advertised a
+//! collection itself still resolves.
 //!
 //! Spec: 2.3.0 §mod_payments_payments_module
 

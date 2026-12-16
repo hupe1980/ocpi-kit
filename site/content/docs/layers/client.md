@@ -70,10 +70,10 @@ A `PeerSession` — `client.peer(&peer, me)`, bound once — gives a typed clien
 | `cpo.commands()` | send a command, and await its result at a URL you serve |
 | `cpo.charging_profiles()` | set, read and clear a profile on a session |
 | `cpo.hub_client_info()` | who a hub says is connected |
-| `cpo.payments()` | terminals and financial advice confirmations, from either side. Needs the `payments` feature: Payments is a 2.3.0 release branch, not core |
+| `cpo.payments()` | terminals and financial advice confirmations, from either side. Part of 2.3.0 since edition 2 |
+| `cpo.invoice_reconciliation()` / `cpo.invoice_reconciliation_receiver()` | pull Invoice Reconciliation Records, and `POST`, `PUT` or `DELETE` them on the invoice's receiver — see [Reconciling an invoice](@/docs/concepts/invoice-reconciliation.md) |
 
-Anything else — the `bookings` and `invoicereconciliation` extension modules, or a peer's vendor
-module — goes through `peer.module(…)`, the untyped `ModuleClient`, which still gives you the
+Anything else — the `bookings` branch module, or a peer's vendor module — goes through `peer.module(…)`, the untyped `ModuleClient`, which still gives you the
 envelope, the routing headers, the retry rule and the URL policy.
 
 Each of these calls a `Peer`'s **discovered** endpoints. A module the peer never advertised is an

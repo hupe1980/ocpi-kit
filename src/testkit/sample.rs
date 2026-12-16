@@ -133,6 +133,27 @@ pub fn cdr_token(uid: &str) -> Result<CdrToken, InvalidString> {
         .build())
 }
 
+/// An Invoice Reconciliation Record issued by [`test_cpo`](super::test_cpo), invoicing `cdrs`.
+///
+/// # Errors
+///
+/// Returns [`InvalidString`] if `id`, `invoice_id` or a CDR id is not a usable `CiString(36)`
+/// (`CiString(255)` for the invoice).
+pub fn invoice_reconciliation_record(
+    id: &str,
+    invoice_id: &str,
+    cdrs: &[&str],
+) -> Result<crate::v2_3_0::invoice_reconciliation::InvoiceReconciliationRecord, InvalidString> {
+    Ok(crate::v2_3_0::invoice_reconciliation::InvoiceReconciliationRecord::builder()
+        .country_code(CiString::new("NL")?)
+        .party_id(CiString::new("TNM")?)
+        .id(CiString::new(id)?)
+        .invoice_id(CiString::new(invoice_id)?)
+        .cdrs(cdrs.iter().map(|c| CiString::new(*c)).collect::<Result<Vec<CiString<36>>, _>>()?)
+        .last_updated(timestamp())
+        .build())
+}
+
 /// A simple Tariff: a per-kWh price with 10% VAT.
 ///
 /// # Errors

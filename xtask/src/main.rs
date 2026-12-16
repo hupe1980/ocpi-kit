@@ -10,6 +10,7 @@
 //! cargo run -p xtask -- errata           # every recorded spec defect is still real
 //! cargo run -p xtask -- no-floats         # money is never a float
 //! cargo run -p xtask -- dead-config       # every setting does something
+//! cargo run -p xtask -- fuzz-targets      # every wire object is fuzzed
 //! ```
 //!
 //! Every task but `no-floats` and `dead-config` reads the specification checkout at
@@ -27,6 +28,7 @@ mod errata;
 mod fixtures;
 mod floats;
 mod fuzz_corpus;
+mod fuzz_targets;
 mod shapes;
 mod spec_sync;
 mod validate_coverage;
@@ -40,6 +42,7 @@ fn main() -> ExitCode {
         Some("enum-coverage") => enums::report(&root, std::env::args().any(|a| a == "--check")),
         Some("field-shapes") => shapes::report(&root, std::env::args().any(|a| a == "--check")),
         Some("fuzz-corpus") => fuzz_corpus::seed(&root),
+        Some("fuzz-targets") => fuzz_targets::run(&root, std::env::args().any(|a| a == "--check")),
         Some("endpoints") => endpoints::report(&root, std::env::args().any(|a| a == "--check")),
         Some("validate-coverage") => {
             validate_coverage::report(&root, std::env::args().any(|a| a == "--check"))
@@ -54,8 +57,8 @@ fn main() -> ExitCode {
         Some("spec-sync") => spec_sync::run(&root, spec_sync::Mode::from_args(std::env::args())),
         Some(other) => Err(format!(
             "unknown task {other:?}; try sync-fixtures, spec-sync, spec-coverage, \
-                 enum-coverage, field-shapes, endpoints, errata, fuzz-corpus, no-floats or \
-                 dead-config"
+                 enum-coverage, field-shapes, endpoints, errata, validate-coverage, fuzz-corpus, \
+                 fuzz-targets, no-floats or dead-config"
         )
         .into()),
         None => {
@@ -96,14 +99,12 @@ fn repo_root() -> PathBuf {
 
 /// The releases whose examples become fixtures, and the fixture directory each feeds.
 ///
-/// The `payments` branch is censused but not synced: its `examples/` is byte-identical to core
-/// 2.3.0's, so copying it would only duplicate `fixtures/2.3.0`. Each census carries its own
-/// release table.
+/// Edition 2 of 2.3.0 carries the Payments examples itself, so there is no payments row. Each
+/// census carries its own release table.
 pub const RELEASES: &[(&str, &str)] = &[
     ("ocpi-2.3.0", "2.3.0"),
     ("ocpi-2.2.1", "2.2.1"),
     ("ocpi-2.3.0-bookings", "2.3.0-bookings"),
-    ("ocpi-2.3.0-payments", "2.3.0-payments"),
     ("ocpi-2.1.1", "2.1.1"),
 ];
 

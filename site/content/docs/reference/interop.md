@@ -61,8 +61,8 @@ unconditionally:
 * A **2.1.1 peer with 39-character Location ids** where the spec says 36. The value arrives
   intact and `validate()` reports it; no flag needed, and none would help.
 * **`Price` shape confusion.** Objects written against 2.2.1's `{excl_vat, incl_vat}` arriving on a
-  2.3.0 endpoint that expects `{before_taxes, taxes[]}`. The specification's own payments examples
-  make this mistake — see [Spec errata](@/docs/reference/errata.md).
+  2.3.0 endpoint that expects `{before_taxes, taxes[]}`. The specification's own Payments examples in
+  edition 2 make this mistake — see [Spec errata](@/docs/reference/errata.md).
 
 ## What actually goes wrong: CDRs
 

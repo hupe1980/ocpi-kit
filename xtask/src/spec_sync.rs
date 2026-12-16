@@ -47,13 +47,58 @@ pub struct Release {
     pub label: String,
     /// Git remote to clone from.
     pub repo: String,
-    /// The branch the pin lives on.
-    pub branch: String,
+    /// Where the pin lives upstream: a branch that may move, or a tag that should not.
+    pub git_ref: GitRef,
     /// The commit the crate is written against.
     pub commit: String,
     /// Other upstream branches worth watching for this release — an unmerged hotfix, say.
     /// `errata --upstream` evaluates every erratum there as well as at the branch head.
     pub watch: Vec<String>,
+}
+
+/// A release's upstream reference.
+///
+/// OCPI publishes some releases as branches that it edits in place and, since edition 2 of 2.3.0,
+/// some as tags. A tag is a stronger pin, but tags can be re-pointed too, so `--latest` watches
+/// both the same way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitRef {
+    /// `branch = "…"` in the manifest.
+    Branch(String),
+    /// `tag = "…"` in the manifest.
+    Tag(String),
+}
+
+impl GitRef {
+    /// The bare name, as written in the manifest.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Branch(name) | Self::Tag(name) => name,
+        }
+    }
+
+    /// What to hand `git fetch origin`: a tag is fully qualified, so a branch of the same name
+    /// cannot shadow it.
+    pub fn refspec(&self) -> String {
+        match self {
+            Self::Branch(name) => name.clone(),
+            Self::Tag(name) => format!("refs/tags/{name}"),
+        }
+    }
+}
+
+impl std::fmt::Display for GitRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Branch(name) => write!(f, "branch {name}"),
+            Self::Tag(name) => write!(f, "tag {name}"),
+        }
+    }
+}
+
+/// The commit `FETCH_HEAD` names. An annotated tag's `FETCH_HEAD` is the tag object, not a commit.
+pub(crate) fn fetched_commit(dir: &Path) -> Result<String, Failure> {
+    Ok(capture(dir, &["rev-parse", "FETCH_HEAD^{commit}"])?.trim().to_owned())
 }
 
 /// The manifest file, relative to the repository root.
@@ -192,9 +237,9 @@ fn fetch(root: &Path, releases: &[Release]) -> Result<bool, Failure> {
     std::fs::create_dir_all(&specs)?;
     for release in releases {
         let dir = specs.join(&release.name);
-        println!("{} <- {} @ {}", release.name, release.branch, short(&release.commit));
+        println!("{} <- {} @ {}", release.name, release.git_ref, short(&release.commit));
         if dir.join(".git").is_dir() {
-            git(&dir, &["fetch", "--quiet", "origin", &release.branch])?;
+            git(&dir, &["fetch", "--quiet", "origin", &release.git_ref.refspec()])?;
         } else {
             if dir.exists() {
                 std::fs::remove_dir_all(&dir)?;
@@ -248,11 +293,11 @@ fn latest(root: &Path, releases: &[Release]) -> Result<bool, Failure> {
             println!("{}: not a git checkout; run --fetch first", release.name);
             continue;
         }
-        git(&dir, &["fetch", "--quiet", "origin", &release.branch])?;
-        let head = capture(&dir, &["rev-parse", "FETCH_HEAD"])?;
-        let head = head.trim();
+        git(&dir, &["fetch", "--quiet", "origin", &release.git_ref.refspec()])?;
+        let head = fetched_commit(&dir)?;
+        let head = head.as_str();
         if head == release.commit {
-            println!("{} @ {} — up to date with {}", release.name, short(head), release.branch);
+            println!("{} @ {} — up to date with {}", release.name, short(head), release.git_ref);
             continue;
         }
         moved = true;
@@ -261,7 +306,7 @@ fn latest(root: &Path, releases: &[Release]) -> Result<bool, Failure> {
         println!(
             "{}: {} moved from {} to {} — {} file(s) changed:",
             release.name,
-            release.branch,
+            release.git_ref,
             short(&release.commit),
             short(head),
             count
@@ -272,7 +317,7 @@ fn latest(root: &Path, releases: &[Release]) -> Result<bool, Failure> {
     }
     if moved {
         println!(
-            "\nupstream has edited a released branch. Read the diff, decide what it means for the \
+            "\nupstream has moved a pinned release. Read the diff, decide what it means for the \
              crate, then move the pin in {MANIFEST} and re-run --fetch --update."
         );
     }
@@ -335,21 +380,29 @@ pub(crate) fn read_manifest(path: &Path) -> Result<Vec<Release>, Failure> {
                     .collect()
             })
             .unwrap_or_default();
+        let git_ref = match (fields.get("branch"), fields.get("tag")) {
+            (Some(branch), None) => GitRef::Branch(branch.clone()),
+            (None, Some(tag)) => GitRef::Tag(tag.clone()),
+            _ => return Err("a [[release]] names exactly one of `branch` or `tag`".into()),
+        };
         let release = Release {
             name: take("name", fields)?,
             label: take("label", fields)?,
             repo: take("repo", fields)?,
-            branch: take("branch", fields)?,
+            git_ref,
             commit: take("commit", fields)?,
             watch,
         };
         // Every one of these reaches `git` as an argument. A value starting with `-` would be read
         // as an option (`--upload-pack=…` runs a command), so the manifest is held to plain ref
         // and directory names before anything is executed.
-        for (field, value) in
-            [("name", &release.name), ("branch", &release.branch), ("commit", &release.commit)]
-                .into_iter()
-                .chain(release.watch.iter().map(|w| ("watch", w)))
+        for (field, value) in [
+            ("name", release.name.as_str()),
+            ("ref", release.git_ref.name()),
+            ("commit", release.commit.as_str()),
+        ]
+        .into_iter()
+        .chain(release.watch.iter().map(|w| ("watch", w.as_str())))
         {
             check_ref_like(field, value)?;
         }
@@ -622,6 +675,29 @@ mod tests {
             let error = read_manifest(&path).expect_err(value).to_string();
             assert!(error.contains("not a plain ref name"), "{field}={value}: {error}");
         }
+    }
+
+    #[test]
+    fn a_release_is_pinned_by_a_branch_or_a_tag_but_not_both() {
+        let dir = std::env::temp_dir().join("xtask-manifest-tag");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.toml");
+        let head =
+            "[[release]]\nname = \"a\"\nlabel = \"l\"\nrepo = \"https://e.com/o.git\"\ncommit = \"c\"\n";
+
+        std::fs::write(&path, format!("{head}tag = \"2.3.0-ed2\"\n")).unwrap();
+        let release = &read_manifest(&path).unwrap()[0];
+        assert_eq!(release.git_ref, GitRef::Tag("2.3.0-ed2".into()));
+        assert_eq!(release.git_ref.refspec(), "refs/tags/2.3.0-ed2", "a branch cannot shadow it");
+        assert_eq!(release.git_ref.to_string(), "tag 2.3.0-ed2");
+
+        for body in ["", "tag = \"t\"\nbranch = \"b\"\n"] {
+            std::fs::write(&path, format!("{head}{body}")).unwrap();
+            let error = read_manifest(&path).expect_err(body).to_string();
+            assert!(error.contains("exactly one of"), "{body:?}: {error}");
+        }
+        std::fs::write(&path, format!("{head}tag = \"--upload-pack=x\"\n")).unwrap();
+        assert!(read_manifest(&path).unwrap_err().to_string().contains("not a plain ref name"));
     }
 
     #[test]

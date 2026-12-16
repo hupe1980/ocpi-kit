@@ -51,6 +51,11 @@ xtask — repository automation for ocpi-kit
                            rediscovering JSON. Pairs a CDR with a Tariff, and a Location with a
                            patch, for the two targets that read two documents from one input.
 
+  fuzz-targets [--check]   Generate fuzz/objects.rs, the list of every object the `wire` fuzz
+                           target decodes, from the model itself: every non-generic `pub struct`
+                           that derives Deserialize in every version module. With --check, fails
+                           when a new object is not in the list. CI runs it.
+
   validate-coverage        Check that every field of every wire object reaches `Validate`. A field
             [--check]      added to a struct and not to its `validate_fields!` call is invisible:
                            the object decodes, validates clean, and the peer's value is never

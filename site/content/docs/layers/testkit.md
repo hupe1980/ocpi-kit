@@ -72,6 +72,10 @@ assert_eq!(peer.cdrs.len(), 1);
 `test_token("c")` as the *opposite* party, so the router's ownership check behaves the way it would
 in a real deployment rather than waving everything through.
 
+It serves Locations, Sessions, CDRs, Tariffs, Tokens and Invoice Reconciliation, both interfaces
+of each. Its Invoice Reconciliation Sender lists only the records the peer issued itself: a record
+a partner pushed to it is that partner's invoice, and is never listed to another partner.
+
 ### What it is not
 
 Not a charge point. Commands, Charging Profiles and Payments are not mounted on purpose: a mock that

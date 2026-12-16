@@ -209,6 +209,17 @@ impl Validate for Cdr {
                 "is required to be set for a Credit CDR",
             );
         }
+        // "Only the values in the total_cost field SHALL contain the negative amounts of the
+        //  original CDR."
+        if self.is_credit() && self.total_cost.excl_vat.is_positive() {
+            v.enter("total_cost");
+            v.report_at(
+                "excl_vat",
+                ViolationCode::Inconsistent,
+                "a Credit CDR's total_cost carries the negative amounts of the CDR it credits",
+            );
+            v.leave();
+        }
         if self.end_date_time < self.start_date_time && self.start_date_time.unix_timestamp() != 0 {
             v.report_at(
                 "end_date_time",
@@ -350,5 +361,23 @@ impl Validate for CdrLocation {
             connector_format,
             connector_power_type,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Validate;
+
+    #[test]
+    fn a_credit_cdr_with_a_positive_total_is_reported() {
+        let original: Cdr =
+            serde_json::from_str(include_str!("../../fixtures/2.2.1/cdr_example.json")).unwrap();
+        let mut credit = original.clone();
+        credit.id = CiString::new(format!("{}-C", original.id.as_str())).unwrap();
+        credit.credit = Some(true);
+        credit.credit_reference_id = Some(CiString::new(original.id.as_str()).unwrap());
+        let wrong = credit.validate().expect_err("positive amounts on a credit");
+        assert!(wrong.iter().any(|v| v.pointer == "/total_cost/excl_vat"), "{wrong:?}");
     }
 }

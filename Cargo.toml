@@ -6,10 +6,10 @@ default-members = ["."]
 
 [package]
 name = "ocpi-kit"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.96"
-description = "OCPI (Open Charge Point Interface) for Rust and EV roaming: exact models for OCPI 2.3.0, 2.2.1 and 2.1.1, async client, axum server, roaming hub, eMAID and EVSE ID parsing, and an auditable tariff engine."
+description = "OCPI (Open Charge Point Interface) for Rust and EV roaming: exact models for OCPI 2.3.0 edition 2, 2.2.1 and 2.1.1, async client, axum server, roaming hub, invoice reconciliation, eMAID and EVSE ID parsing, and an auditable tariff engine."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/hupe1980/ocpi-kit"
 documentation = "https://docs.rs/ocpi-kit"
@@ -22,8 +22,8 @@ exclude = ["/concepts", "/specs", "/.specify", "/.claude", "/scripts", "/.github
 name = "ocpi_kit"
 
 [dependencies]
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 rust_decimal = { version = "1.42.1", default-features = false, features = ["std", "serde"] }
 time = { version = "0.3.55", default-features = false, features = ["std", "formatting", "parsing", "macros"] }
 thiserror = { version = "2.0.20", optional = true }
@@ -75,7 +75,7 @@ clap = { version = "4.6.6", optional = true, features = ["derive", "env"] }
 criterion = { version = "0.8.0", default-features = false, features = ["cargo_bench_support"] }
 insta = { version = "1.48.0", features = ["json"] }
 proptest = "1.11.0"
-serde_json = { version = "1.0.151", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread"] }
 wiremock = "0.6.5"
 
@@ -83,20 +83,15 @@ wiremock = "0.6.5"
 default = ["v2_3_0", "v2_2_1", "transport"]
 
 # ---- wire models -------------------------------------------------------
-## OCPI 2.3.0 wire model (the canonical model of this crate).
+## OCPI 2.3.0 edition 2 wire model, Payments and Invoice Reconciliation included (the canonical
+## model of this crate).
 v2_3_0 = ["dep:bon"]
 ## OCPI 2.2.1 wire model, defined as a delta from the 2.3.0 model.
 v2_2_1 = ["v2_3_0"]
 ## OCPI 2.1.1 wire model (legacy), defined as a delta from the 2.3.0 model.
 v2_1_1 = ["v2_3_0"]
-## Bookings extension module of the OCPI 2.3.0 `bookings` release branch.
+## Bookings module of the OCPI 2.3.0 `bookings` release branch, which edition 2 does not include.
 bookings = ["v2_3_0"]
-## Payments module of the OCPI 2.3.0 `payments` release branch.
-##
-## Payments is not part of OCPI 2.3.0 core: the branch defines the module and the
-## `Tariff.preauthorize_amount` field it adds to a core object — the same shape as `bookings`.
-## Invoice Reconciliation is core, so it needs no feature of its own.
-payments = ["v2_3_0"]
 
 # ---- layers ------------------------------------------------------------
 ## Envelope, headers, credentials tokens, pagination, routing, URL builders, PATCH.
@@ -155,7 +150,6 @@ full = [
     "v2_2_1",
     "v2_3_0",
     "bookings",
-    "payments",
     "transport",
     "client",
     "server",
@@ -183,7 +177,7 @@ required-features = ["client", "server", "testkit"]
 
 [[test]]
 name = "modules"
-required-features = ["client", "server", "testkit", "payments"]
+required-features = ["client", "server", "testkit"]
 
 [[test]]
 name = "hub"

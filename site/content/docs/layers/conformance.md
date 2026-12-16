@@ -36,6 +36,36 @@ peer, and this crate's test suite requires that this runner finds nothing wrong 
 The exit status is non-zero when anything **failed**, so it drops into CI as a partner-integration
 gate. `--no-fail` reports without failing the build.
 
+## What this build supports
+
+OCPI 2.3.0 means **edition 2** (tag `2.3.0-ed2`, 23 November 2026), the text sent to CEN-CENELEC.
+2.2.1 and 2.1.1 are supported alongside it; see [Versions and conversion](@/docs/concepts/versions.md).
+
+| Module | Model | Client | Server | `MockPeer` | Pulled by the runner |
+|---|---|---|---|---|---|
+| `credentials`, `versions` | yes | yes | yes | yes | discovery checks |
+| `locations` | yes | yes | yes | yes | yes |
+| `sessions` | yes | yes | yes | yes | yes |
+| `cdrs` | yes | yes | yes | yes | yes |
+| `tariffs` | yes | yes | yes | yes | yes |
+| `tokens` | yes | yes | yes | yes | yes |
+| `hubclientinfo` | yes | yes | yes | no — it is not a hub | yes |
+| `invoicereconciliation` | yes | yes | yes | yes | yes |
+| `payments` | yes | yes | yes | no — see below | yes, both collections |
+| `commands` | yes | yes | yes | no — see below | no — it has no list to read |
+| `chargingprofiles` | yes | yes | yes | no — see below | no — it has no list to read |
+| `Booking` | with the `bookings` feature | **refused** | **refused** | no | no |
+
+**Payments** is part of 2.3.0 edition 2. Its two collections, terminals and financial advice
+confirmations, hang off the one `payments` endpoint a peer advertises, and are pulled as separate
+checks.
+
+**Commands, Charging Profiles and Payments** are not on the mock peer: each answers with a result
+only a charge point or payment terminal can produce.
+
+**Bookings** is a release branch outside edition 2, so it gets the wire model only. Reach a peer's
+bookings endpoint with the untyped `ModuleClient`.
+
 ## It never changes anything
 
 The runner issues `GET` requests and exactly two deliberately-unauthenticated ones. It does not
@@ -67,7 +97,7 @@ everything downstream for reasons that are hard to read.
 | `headers.request_id` / `headers.correlation_id` | both echoed on the response |
 | `headers.timestamp` | the envelope timestamp is within the clock skew you allow |
 | `auth.empty` / `auth.wrong` / `auth.unauthenticated` | a missing, malformed or wrong credentials token is refused |
-| `module.page` | each offered Sender interface returns a decodable page |
+| `module.page` | each offered Sender collection returns a decodable page — Locations, Sessions, CDRs, Tariffs, Tokens, Hub Client Info, Invoice Reconciliation, and both Payments collections |
 | `module.limit` / `module.xlimit` | the requested `limit` is never exceeded, and `X-Limit` agrees |
 | `module.link` / `module.total` | `X-Total-Count` is sent, and `Link: rel="next"` appears exactly when it says there is more |
 | `module.link_host` | the next link stays on the same host and passes the `UrlPolicy` |
