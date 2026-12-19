@@ -116,11 +116,11 @@
     </a>
     <a class="tile" href="{{ get_url(path='@/docs/layers/server.md') }}">
       <h3>Server</h3>
-      <p>An <code>axum</code> router driven by one trait per module and interface. Discovery generated from what you mounted.</p>
+      <p>An <code>axum</code> router driven by one trait per module and interface. Every route mounted where its version details advertise it.</p>
     </a>
     <a class="tile" href="{{ get_url(path='@/docs/layers/hub.md') }}">
       <h3>Hub</h3>
-      <p>Routing table, broadcast push, open routing, GET All, and version bridging with loss accounting.</p>
+      <p>Authenticated ingress that checks <code>OCPI-from</code>, routing table, broadcast push, open routing, GET All, and version bridging with loss accounting.</p>
     </a>
     <a class="tile" href="{{ get_url(path='@/docs/layers/tariffs.md') }}">
       <h3>Tariffs</h3>
@@ -150,7 +150,7 @@
   <ul class="stats">
     <li><strong>216</strong><span>object field-censuses across four releases</span></li>
     <li><strong>218</strong><span>spec examples, each with a recorded expectation</span></li>
-    <li><strong>650+</strong><span>tests, in both JSON number modes</span></li>
+    <li><strong>690+</strong><span>tests, in both JSON number modes</span></li>
     <li><strong>0</strong><span>floats in the wire models or the pricing engine</span></li>
   </ul>
   <p class="center">

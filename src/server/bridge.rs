@@ -163,16 +163,7 @@ impl OcpiState {
     /// has one; where it does not, the deployment runs one router per role and only one interface
     /// of a module is mounted, so what is mounted settles it.
     pub(crate) fn endpoint_of(&self, path: &str) -> Option<(ModuleId, InterfaceRole, String)> {
-        let mut segments = path.split('/').filter(|s| !s.is_empty()).peekable();
-        let mut prefixed = false;
-        if let Some(prefix) = self.config().receiver_path_prefix.as_deref()
-            && segments.peek() == Some(&prefix)
-        {
-            segments.next();
-            prefixed = true;
-        }
-        let module = ModuleId::from(segments.next()?);
-        let below = segments.collect::<Vec<_>>().join("/");
+        let (module, prefixed, below) = classify_path(self.config().receiver_prefix(), path)?;
         let interface = if prefixed {
             InterfaceRole::Receiver
         } else if self.mounted().contains(&module, InterfaceRole::Sender) {
@@ -182,4 +173,26 @@ impl OcpiState {
         };
         Some((module, interface, below))
     }
+}
+
+/// Splits a path below the version base into module, whether it lies under the receiver prefix,
+/// and the path below the module endpoint.
+///
+/// The one statement of the prefix rule: the router classifies its own requests with it and a
+/// hub classifies the requests it forwards with it. `prefix` is normalised, as
+/// [`ServerConfig::receiver_prefix`](super::ServerConfig::receiver_prefix) returns it, and may
+/// span several segments (`ocpi/in`); it matches whole segments only, so `receivers/…` is not
+/// under `receiver`.
+pub(crate) fn classify_path(prefix: Option<&str>, path: &str) -> Option<(ModuleId, bool, String)> {
+    let (rest, prefixed) = match prefix {
+        Some(prefix) => match path.trim_start_matches('/').strip_prefix(prefix) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => (rest, true),
+            _ => (path, false),
+        },
+        None => (path, false),
+    };
+    let mut segments = rest.split('/').filter(|s| !s.is_empty());
+    let module = ModuleId::from(segments.next()?);
+    let below = segments.collect::<Vec<_>>().join("/");
+    Some((module, prefixed, below))
 }

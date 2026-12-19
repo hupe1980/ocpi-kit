@@ -12,6 +12,7 @@ use crate::types::{PartyRef, Url};
 use crate::{InterfaceRole, ModuleId, VersionNumber};
 
 use super::routing_table::RoutingTable;
+use crate::server::{AuthenticatedPeer, OcpiErrorResponse, ServerConfig, classify_path};
 
 /// What the hub was asked to relay.
 #[derive(Debug)]
@@ -41,6 +42,82 @@ pub struct Forwardable {
 }
 
 impl Forwardable {
+    /// The request a connected platform sent, ready to forward — or why it must not be.
+    ///
+    /// `parts.uri` is the path **below the version base** the hub publishes, which is what a
+    /// handler sees under `axum::Router::nest`. The module, the interface and the path below the
+    /// module are read with the rule the router mounts and advertises its own interfaces with:
+    /// under [`ServerConfig::receiver_path_prefix`] is a Receiver interface, anything else a
+    /// Sender interface. The query is kept, a missing `X-Request-ID` is generated, and an empty
+    /// body is no body.
+    ///
+    /// # Errors
+    ///
+    /// Refused with an [`OcpiErrorResponse`] carrying the request's IDs, so a handler answers
+    /// with `?`:
+    ///
+    /// * the sender is not the platform's: `OCPI-from-*` names a party `peer` did not register —
+    ///   `2001`. *"OCPI-from-country-code / OCPI-from-party-id: … the connected party this message
+    ///   is sent from."* A hub that relays it vouches for a sender it never checked;
+    /// * no `OCPI-from-*` headers — `2001`; a routed message names its sender;
+    /// * a configuration module — `2001`. *"Credentials, Versions and Hub Client Info are not to
+    ///   be routed"*;
+    /// * `CREDENTIALS_TOKEN_A` on a functional module — HTTP 401, as the router answers;
+    /// * no module segment, or a `config` without a receiver prefix, under which Sender and
+    ///   Receiver paths cannot be told apart — `2001`.
+    ///
+    /// A hub peering with another hub, which sends for parties it does not hold, builds the
+    /// `Forwardable` by hand instead.
+    ///
+    /// Spec: 2.3.0 §transport_and_format_message_routing
+    pub fn from_request(
+        parts: &http::request::Parts,
+        body: &[u8],
+        peer: &AuthenticatedPeer,
+        version: VersionNumber,
+        config: &ServerConfig,
+    ) -> Result<Self, OcpiErrorResponse> {
+        let ids = RequestIds::from_headers_or_generate(&parts.headers);
+        let refuse = |error: OcpiError| OcpiErrorResponse::new(error).with_ids(ids.clone());
+        let unroutable = |why: String| refuse(OcpiError::NotRoutable(why));
+
+        let Some(prefix) = config.receiver_prefix() else {
+            return Err(unroutable(
+                "this hub publishes no receiver prefix, so a Sender and a Receiver path cannot be told apart"
+                    .to_owned(),
+            ));
+        };
+        let path = parts.uri.path();
+        let Some((module, prefixed, below)) = classify_path(Some(prefix), path) else {
+            return Err(unroutable(format!("{path} names no module")));
+        };
+        if module.is_configuration() {
+            return Err(unroutable(format!("the {module} module is not routed")));
+        }
+        peer.check_scope(&module).map_err(refuse)?;
+        let Some(routing) = RoutingHeaders::from_headers(&parts.headers) else {
+            return Err(unroutable("a routed request names its sender in OCPI-from-*".to_owned()));
+        };
+        if !peer.owns(&routing.from) {
+            return Err(unroutable(format!(
+                "OCPI-from {} is not a party this platform registered",
+                routing.from
+            )));
+        }
+
+        Ok(Self {
+            method: parts.method.clone(),
+            module,
+            interface: if prefixed { InterfaceRole::Receiver } else { InterfaceRole::Sender },
+            path: below,
+            query: parts.uri.query().map(str::to_owned),
+            routing,
+            ids,
+            body: (!body.is_empty()).then(|| body.to_vec()),
+            version,
+        })
+    }
+
     /// The scenario this request is, from its headers and method.
     ///
     /// > *To send a Broadcast Push, the client uses the party-id and country-code of the Hub in
@@ -707,5 +784,176 @@ mod tests {
         // A transport failure whose message happens to contain the word is still a 4003.
         let misleading = map_hub_error(OcpiError::Transport("connect: timed out resolving".into()));
         assert_eq!(misleading.status_code(), StatusCode::CONNECTION_PROBLEM);
+    }
+
+    mod ingress {
+        use super::*;
+        use crate::transport::TokenRole;
+        use crate::v2_3_0::credentials::PartyRole;
+        use crate::v2_3_0::types::Role;
+
+        fn party(id: &str) -> PartyRef {
+            PartyRef::new("NL", id).unwrap()
+        }
+
+        fn platform(token: TokenRole, parties: &[&str]) -> AuthenticatedPeer {
+            AuthenticatedPeer {
+                peer_id: "cpo".to_owned(),
+                role: token,
+                roles: parties.iter().map(|p| PartyRole::new(party(p), Role::Cpo)).collect(),
+                version: VersionNumber::V2_3_0,
+            }
+        }
+
+        fn parts(method: &str, uri: &str, from: Option<&str>) -> http::request::Parts {
+            let mut builder = http::Request::builder().method(method).uri(uri);
+            if let Some(from) = from {
+                builder = builder
+                    .header(crate::transport::headers::OCPI_FROM_COUNTRY_CODE, "NL")
+                    .header(crate::transport::headers::OCPI_FROM_PARTY_ID, from)
+                    .header(crate::transport::headers::OCPI_TO_COUNTRY_CODE, "DE")
+                    .header(crate::transport::headers::OCPI_TO_PARTY_ID, "EMS");
+            }
+            builder.body(()).unwrap().into_parts().0
+        }
+
+        fn ingest(
+            parts: &http::request::Parts,
+            body: &[u8],
+            peer: &AuthenticatedPeer,
+        ) -> Result<Forwardable, OcpiErrorResponse> {
+            ingest_with(parts, body, peer, &ServerConfig::default())
+        }
+
+        fn ingest_with(
+            parts: &http::request::Parts,
+            body: &[u8],
+            peer: &AuthenticatedPeer,
+            config: &ServerConfig,
+        ) -> Result<Forwardable, OcpiErrorResponse> {
+            Forwardable::from_request(parts, body, peer, VersionNumber::V2_3_0, config)
+        }
+
+        fn refused_2001(result: Result<Forwardable, OcpiErrorResponse>, says: &str) {
+            match result.as_ref().map_err(OcpiErrorResponse::error) {
+                Err(OcpiError::NotRoutable(why)) => assert!(why.contains(says), "{why}"),
+                other => panic!("expected a 2001 saying {says:?}, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn a_receiver_write_is_classified_with_everything_it_carries() {
+            let peer = platform(TokenRole::C, &["TNM"]);
+            let request =
+                ingest(&parts("PUT", "/receiver/locations/NL/TNM/LOC1?x=1", Some("TNM")), b"{}", &peer)
+                    .expect("routable");
+            assert_eq!(request.method, Method::PUT);
+            assert_eq!(request.module, ModuleId::Locations);
+            assert_eq!(request.interface, InterfaceRole::Receiver);
+            assert_eq!(request.path, "NL/TNM/LOC1");
+            assert_eq!(request.query.as_deref(), Some("x=1"));
+            assert_eq!(request.routing.from, party("TNM"));
+            assert_eq!(request.routing.to, Some(PartyRef::new("DE", "EMS").unwrap()));
+            assert_eq!(request.body.as_deref(), Some(&b"{}"[..]));
+            assert!(!request.ids.request_id.is_empty(), "a missing X-Request-ID is generated");
+        }
+
+        #[test]
+        fn a_sender_read_has_no_body() {
+            let peer = platform(TokenRole::C, &["TNM"]);
+            let request =
+                ingest(&parts("GET", "/locations?limit=10", Some("TNM")), b"", &peer).expect("routable");
+            assert_eq!(request.interface, InterfaceRole::Sender);
+            assert_eq!(request.path, "");
+            assert_eq!(request.query.as_deref(), Some("limit=10"));
+            assert_eq!(request.body, None);
+        }
+
+        #[test]
+        fn the_ingress_classifies_every_path_as_the_router_does() {
+            for prefix in ["receiver", "/receiver/", "ocpi/in"] {
+                let config = ServerConfig::default().with_receiver_path_prefix(prefix);
+                let normalised = config.receiver_prefix().unwrap().to_owned();
+                let state = crate::server::OcpiState::serving_everything(config);
+                let peer = platform(TokenRole::C, &["TNM"]);
+                for path in [
+                    format!("/{normalised}/locations/NL/TNM/LOC1"),
+                    format!("/{normalised}/commands/START_SESSION"),
+                    "/locations/LOC1/EVSE1/1".to_owned(),
+                    "/commands/START_SESSION/1".to_owned(),
+                ] {
+                    let request = ingest_with(&parts("PUT", &path, Some("TNM")), b"", &peer, state.config())
+                        .unwrap_or_else(|e| panic!("{prefix}: {path}: {:?}", e.error()));
+                    let (module, interface, below) = state.endpoint_of(&path).unwrap();
+                    assert_eq!(
+                        (request.module, request.interface, request.path),
+                        (module, interface, below),
+                        "{prefix}: {path}"
+                    );
+                }
+                // A segment that only starts like the prefix is a module of its own, not the prefix.
+                let lookalike = format!("/{normalised}s/tariffs");
+                let request = ingest_with(&parts("GET", &lookalike, Some("TNM")), b"", &peer, state.config())
+                    .unwrap_or_else(|e| panic!("{lookalike}: {:?}", e.error()));
+                assert_eq!(request.interface, InterfaceRole::Sender, "{lookalike}");
+                assert_ne!(request.module, ModuleId::Tariffs, "{lookalike}");
+            }
+        }
+
+        #[test]
+        fn a_from_the_platform_did_not_register_is_refused() {
+            let peer = platform(TokenRole::C, &["TNM"]);
+            refused_2001(
+                ingest(&parts("PUT", "/receiver/locations/NL/XXX/LOC1", Some("XXX")), b"{}", &peer),
+                "NL/XXX is not a party this platform registered",
+            );
+            let two = platform(TokenRole::C, &["TNM", "TN2"]);
+            for from in ["TNM", "TN2"] {
+                assert!(ingest(&parts("GET", "/locations", Some(from)), b"", &two).is_ok(), "{from}");
+            }
+        }
+
+        #[test]
+        fn a_routed_request_without_a_sender_is_refused() {
+            let peer = platform(TokenRole::C, &["TNM"]);
+            refused_2001(ingest(&parts("GET", "/locations", None), b"", &peer), "OCPI-from");
+        }
+
+        #[test]
+        fn configuration_modules_are_never_routed() {
+            let peer = platform(TokenRole::C, &["TNM"]);
+            for path in
+                ["/credentials", "/versions", "/hubclientinfo/NL/TNM", "/receiver/hubclientinfo/NL/TNM"]
+            {
+                refused_2001(ingest(&parts("GET", path, Some("TNM")), b"", &peer), "is not routed");
+            }
+        }
+
+        #[test]
+        fn token_a_is_refused_as_the_router_refuses_it() {
+            let peer = platform(TokenRole::A, &["TNM"]);
+            let error = ingest(&parts("PUT", "/receiver/locations/NL/TNM/LOC1", Some("TNM")), b"{}", &peer)
+                .expect_err("token A");
+            assert!(matches!(error.error(), OcpiError::TokenAOutOfScope));
+            assert_eq!(error.error().http_status(), 401);
+        }
+
+        #[test]
+        fn no_module_or_no_prefix_is_refused() {
+            let peer = platform(TokenRole::C, &["TNM"]);
+            for path in ["/", "/receiver", "/receiver/"] {
+                refused_2001(ingest(&parts("GET", path, Some("TNM")), b"", &peer), "names no module");
+            }
+            let split = ServerConfig::default().one_router_per_role();
+            let error = Forwardable::from_request(
+                &parts("GET", "/locations", Some("TNM")),
+                b"",
+                &peer,
+                VersionNumber::V2_3_0,
+                &split,
+            )
+            .expect_err("no prefix");
+            assert!(matches!(error.error(), OcpiError::NotRoutable(why) if why.contains("receiver prefix")));
+        }
     }
 }

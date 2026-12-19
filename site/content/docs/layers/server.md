@@ -162,6 +162,44 @@ Mounting both interfaces of one of those modules on a prefix-less router is a co
 and it panics at start-up with an explanation — in either mount order — rather than producing a
 router that misroutes in production.
 
+### Mounted where advertised, by construction
+
+A route and the URL the version details give for it come from one rule: an interface lives at
+`{base}/{module}`, or at `{base}/{prefix}/{module}` when it is a Receiver and a prefix is set.
+Every route is written relative to that, so none can sit somewhere a partner was not told about.
+The Commands Receiver, for instance, is `POST {base}/receiver/commands/{command}` by default, while
+the result callback your eMSP hands out stays at `{base}/commands/{command}/{unique_id}` — the
+Sender interface, which is where `CallbackUrls::command_result` points.
+
+To see what partners will see, ask the router before you build it:
+
+```rust
+let router = peer.mount(OcpiRouter::new(VersionNumber::V2_3_0, base, tokens));
+for endpoint in &router.version_details().endpoints {
+    println!("{} {} {}", endpoint.identifier, endpoint.role, endpoint.url);
+}
+let app = router.build();
+```
+
+A prefix is normalised once: `"receiver"`, `"/receiver/"` and `"receiver/"` publish the same URLs,
+and `""` publishes none. `ServerConfig::receiver_prefix()` gives it as it appears in a path.
+
+### URLs a handler hands back
+
+A handler sometimes answers with a URL: the `Location` of a CDR it was pushed, the base of a
+paging `Link`. Build it from `RequestContext::endpoint`, the advertised URL of the interface the
+request arrived at, rather than from configuration:
+
+```rust
+async fn post_cdr(&self, cdr: Cdr, context: RequestContext) -> Handled<Url> {
+    let location = context.endpoint.join_segment(cdr.id.as_str());
+    self.store.insert(cdr);
+    Ok(location)
+}
+```
+
+It is right under any prefix, any base URL and any version the router is published as.
+
 ## Extractors
 
 The request-side vocabulary is available as axum extractors if you want to write handlers by hand:
@@ -169,6 +207,8 @@ The request-side vocabulary is available as axum extractors if you want to write
 headers), `Page` (the pagination query), `Owner` (the `country_code`/`party_id` path pair),
 `OcpiJson` (a validated body) and `OcpiPatch` (a merge patch with its `last_updated` rule already
 enforced).
+`Auth` works with your own state too: implement `AuthState` (a token store and the `Quirks`) and
+use `State<Arc<YourState>>`, as the [hub ingress](@/docs/layers/hub.md) does.
 
 Note that `OcpiPatch` is for `PATCH` specifically. Payments' `POST .../terminals/activate` carries
 a partial object too — *"the terminal_id is optional in the activation request"* — but nothing is

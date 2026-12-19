@@ -80,9 +80,9 @@ That is what lets two parties compare reasoning instead of comparing totals and 
 | `transport` | `transport` | envelope, status codes, headers, credentials tokens, pagination, routing, PATCH |
 | `client` | `client` | async client over `reqwest`, registration handshake, paginated crawls, a typed client per module — canonical objects whatever the peer runs |
 | `server` | `server` | `axum` router driven by one trait per module and interface; publish 2.2.1 and 2.3.0 from one set of handlers |
-| `hub` | `hub` | routing table, broadcast push, open routing, GET All, version bridging |
+| `hub` | `hub` | authenticated ingress with `OCPI-from` checks, routing table, broadcast push, open routing, GET All, version bridging |
 | `tariffs` | `tariffs` | auditable pricing engine over CDRs and Sessions, a Tariff linter, and a CDR invoice check |
-| `testkit` | `testkit` | validated samples, in-memory stores with spec-accurate pagination, and `MockPeer` — a complete, conformant OCPI party to point a partner at |
+| `testkit` | `testkit` | validated samples in 2.3.0 and 2.2.1, a seeded `Generator` of valid objects, in-memory stores with spec-accurate pagination, and `MockPeer` — a complete, conformant OCPI party to point a partner at |
 | conformance runner | `client` | drive a live peer through the spec's rules, read-only |
 | `schema` | `schema` | `JsonSchema` for every wire type |
 | `ocpi` CLI | `cli` | `validate`, `versions`, `pull`, `price`, `reconcile`, `lint`, `convert`, `conformance`, `serve-mock`, `schema` |
@@ -175,27 +175,21 @@ router handles the rest:
 
 ## Hub
 
-The `hub` feature recognises the four routing arrangements (Direct, Broadcast Push, Open Routing
-Request, GET All via hub) from the headers and method alone, and **refuses the combinations that
-are none of them** rather than guessing — a `GET` addressed to the hub must not become a Broadcast
-Push. It keeps the rules a hub must not break: a new `X-Request-ID` with the same
-`X-Correlation-ID`, `last_updated` never touched, `GET` never broadcast, configuration modules
-never routed.
-
-It **translates between versions in flight** and appends what the crossing cost to the
-`status_message`:
+One call turns an authenticated request into something the hub can relay, and refuses what must
+not be relayed: an `OCPI-from` the platform did not register, a configuration module, token A.
 
 ```rust
-let relayed = forwarder.relay(&request, &to, routing).await;   // 2.3.0 eMSP ⇄ 2.2.1 CPO
-let response = relayed.outcome?;
-// response.data is in the requester's version.
-// response.status_message: "version bridged with 1 loss(es): /help_phone: OCPI 2.2.1 has no …"
+let request = Forwardable::from_request(&parts, &body, &peer, VersionNumber::V2_3_0, &config)?;
+let relayed = forwarder.relay(&request, &to, request.routing.clone()).await;   // 2.3.0 ⇄ 2.2.1
+// relayed.outcome?.status_message: "version bridged with 1 loss(es): /help_phone: …"
 ```
 
-Fan-out is concurrent and bounded (`Forwarder::with_concurrency`, default 16). A crossing with no
-conversions — anything involving 2.1.1 — is **refused** rather than relayed;
-`Forwarder::on_unbridgeable(Unbridgeable::RelayVerbatim)` is there for a hub that is deliberately a
-pipe.
+`Forwardable::scenario()` tells Direct, Broadcast Push, Open Routing and GET All apart from the
+headers and method, and **refuses the combinations that are none of them**: a `GET` addressed to
+the hub is never broadcast. Forwarded requests get a new `X-Request-ID` and keep the
+`X-Correlation-ID`; `last_updated` is never touched. Fan-out is concurrent and bounded. A crossing
+with no conversions (anything involving 2.1.1) is refused unless you opt into
+`Unbridgeable::RelayVerbatim`.
 
 ## Tariffs
 
@@ -322,9 +316,10 @@ every field's cardinality and length, and all 218 of the specification's own exa
 recorded expectation. A weekly job fails when an upstream branch moves.
 
 On top: property tests for the laws the crate relies on, seven fuzz targets seeded from the
-examples — one of them decoding every object in the model from a generated list CI keeps current — mutation testing over the pricing engine, misbehaving mock peers, a hub relaying to real
-servers asserting on the headers they received, and the conformance runner pointed at this crate's
-own server. Clippy `pedantic`, every feature pair, `cargo deny`. Exact arithmetic costs about 9× an
+examples (one decodes every object in the model), mutation testing over the pricing engine,
+misbehaving mock peers, a hub relaying to real servers asserting on the headers they received,
+every advertised endpoint called under five router layouts, and the conformance runner pointed at
+this crate's own server. Clippy `pedantic`, every feature pair, `cargo deny`. Exact arithmetic costs about 9× an
 `f64` add, under 2% of decoding the page it arrived on.
 See [how it is verified](https://hupe1980.github.io/ocpi-kit/docs/reference/verification/) and
 [spec traceability](https://hupe1980.github.io/ocpi-kit/docs/reference/traceability/).
