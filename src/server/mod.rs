@@ -57,6 +57,7 @@ mod router;
 mod traits;
 
 pub use auth::{AuthenticatedPeer, InMemoryTokenStore, MountedModules, PeerRegistry, TokenStore};
+#[cfg(feature = "hub")]
 pub(crate) use bridge::classify_path;
 pub use error::{HttpStatusCode, OcpiErrorResponse, OcpiReply, echo_ids};
 pub use extract::{
