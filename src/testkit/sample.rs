@@ -3,6 +3,10 @@
 //! Every object these produce passes [`Validate`](crate::types::Validate); that is asserted by
 //! this module's own tests, so a test that starts from one of these is starting from something
 //! conformant.
+//!
+//! The functions here build the canonical 2.3.0 objects; [`v2_2_1`] has the same samples in the
+//! 2.2.1 shape, for a test that plays a partner on the older version. For many *different* valid
+//! objects, use a [`Generator`](super::Generator).
 
 use crate::types::{CiString, DateTime, Extensions, InvalidString, Number, Url};
 use crate::v2_3_0::cdrs::{
@@ -292,6 +296,98 @@ pub fn credentials(
         .build())
 }
 
+/// A `START_SESSION` for [`token`] at the EVSE and connector of [`location`].
+///
+/// `response_url` is where the result is to be posted; build it with
+/// [`CallbackUrls::command_result`](crate::server::CallbackUrls::command_result) when the test
+/// also plays the eMSP.
+///
+/// # Errors
+///
+/// Returns [`InvalidString`] if any of the fixed values is not usable, which cannot happen.
+pub fn start_session(response_url: Url) -> Result<crate::v2_3_0::commands::StartSession, InvalidString> {
+    Ok(crate::v2_3_0::commands::StartSession::builder()
+        .response_url(response_url)
+        .token(token("012345678")?)
+        .location_id(CiString::new("LOC1")?)
+        .evse_uid(CiString::new("3256")?)
+        .connector_id(CiString::new("1")?)
+        .build())
+}
+
+/// The `CommandResult` a Charge Point that did what it was asked sends back.
+#[must_use]
+pub fn command_result() -> crate::v2_3_0::commands::CommandResult {
+    crate::v2_3_0::commands::CommandResult::new(crate::v2_3_0::commands::CommandResultType::Accepted)
+}
+
+/// The same samples in the OCPI 2.2.1 shape.
+///
+/// Each is the canonical sample of the same name crossed to 2.2.1 by this crate's own conversion,
+/// which records nothing lost for any of them — asserted by a test, so a 2.2.1 sample is equal,
+/// field for field, to the 2.3.0 one a handler sees after the router translated it.
+///
+/// ```
+/// use ocpi_kit::testkit::sample;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let session = sample::v2_2_1::session("101")?;
+/// let body = serde_json::to_string(&session)?; // what a 2.2.1 CPO pushes
+/// # assert!(body.contains("\"kwh\""));
+/// # Ok(())
+/// # }
+/// ```
+pub mod v2_2_1 {
+    use crate::convert::Downgrade;
+    use crate::types::{InvalidString, Url};
+    use crate::v2_2_1 as old;
+
+    macro_rules! downgraded {
+        ($($(#[$doc:meta])* $name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {$(
+            $(#[$doc])*
+            ///
+            /// # Errors
+            ///
+            /// As the canonical sample of the same name.
+            pub fn $name($($arg: $ty),*) -> Result<$out, InvalidString> {
+                Ok(super::$name($($arg),*)?.downgrade().expect_lossless())
+            }
+        )*};
+    }
+
+    downgraded! {
+        /// [`super::connector`] in the 2.2.1 shape.
+        connector(id: &str) -> old::locations::Connector;
+        /// [`super::evse`] in the 2.2.1 shape.
+        evse(uid: &str) -> old::locations::Evse;
+        /// [`super::location`] in the 2.2.1 shape.
+        location(id: &str) -> old::locations::Location;
+        /// [`super::token`] in the 2.2.1 shape.
+        token(uid: &str) -> old::tokens::Token;
+        /// [`super::cdr_token`] in the 2.2.1 shape.
+        cdr_token(uid: &str) -> old::cdrs::CdrToken;
+        /// [`super::tariff`] in the 2.2.1 shape.
+        tariff(id: &str, price_per_kwh: &str) -> old::tariffs::Tariff;
+        /// [`super::session`] in the 2.2.1 shape.
+        session(id: &str) -> old::sessions::Session;
+        /// [`super::cdr`] in the 2.2.1 shape.
+        cdr(id: &str) -> old::cdrs::Cdr;
+        /// [`super::credentials`] in the 2.2.1 shape.
+        credentials(token: &str, versions_url: &str) -> old::credentials::Credentials;
+        /// [`super::start_session`] in the 2.2.1 shape.
+        start_session(response_url: Url) -> old::commands::StartSession;
+    }
+
+    /// [`super::cdr_location`] in the 2.2.1 shape.
+    ///
+    /// # Errors
+    ///
+    /// As [`super::cdr_location`].
+    pub fn cdr_location() -> Result<old::cdrs::CdrLocation, InvalidString> {
+        Ok(super::cdr_location()?.downgrade().expect_lossless())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,6 +403,46 @@ mod tests {
         session("101").unwrap().validate().unwrap();
         cdr("CDR1").unwrap().validate().unwrap();
         credentials("test-token", "https://example.com/ocpi/versions").unwrap().validate().unwrap();
+        start_session(Url::new("https://msp.example.com/cb/1").unwrap()).unwrap().validate().unwrap();
+        command_result().validate().unwrap();
+    }
+
+    /// Each 2.2.1 sample validates, survives JSON, and is the canonical sample once upgraded —
+    /// which is what a handler behind a 2.2.1 router receives.
+    #[test]
+    fn every_2_2_1_sample_is_the_canonical_one_in_the_older_shape() {
+        use crate::convert::Upgrade;
+        fn check<Old, New>(old: Old, new: New)
+        where
+            Old: Validate
+                + serde::Serialize
+                + serde::de::DeserializeOwned
+                + PartialEq
+                + core::fmt::Debug
+                + Upgrade<New>,
+            New: PartialEq + core::fmt::Debug,
+        {
+            old.validate().unwrap();
+            let json = serde_json::to_string(&old).unwrap();
+            let decoded: Old = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, old);
+            assert_eq!(decoded.upgrade().expect_lossless(), new);
+        }
+        let url = Url::new("https://msp.example.com/ocpi/2.2.1/commands/START_SESSION/1").unwrap();
+        check(v2_2_1::connector("1").unwrap(), connector("1").unwrap());
+        check(v2_2_1::evse("3256").unwrap(), evse("3256").unwrap());
+        check(v2_2_1::location("LOC1").unwrap(), location("LOC1").unwrap());
+        check(v2_2_1::token("012345678").unwrap(), token("012345678").unwrap());
+        check(v2_2_1::cdr_token("012345678").unwrap(), cdr_token("012345678").unwrap());
+        check(v2_2_1::cdr_location().unwrap(), cdr_location().unwrap());
+        check(v2_2_1::tariff("T1", "0.25").unwrap(), tariff("T1", "0.25").unwrap());
+        check(v2_2_1::session("101").unwrap(), session("101").unwrap());
+        check(v2_2_1::cdr("CDR1").unwrap(), cdr("CDR1").unwrap());
+        check(
+            v2_2_1::credentials("t", "https://example.com/versions").unwrap(),
+            credentials("t", "https://example.com/versions").unwrap(),
+        );
+        check(v2_2_1::start_session(url.clone()).unwrap(), start_session(url).unwrap());
     }
 
     #[test]

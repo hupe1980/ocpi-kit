@@ -11,16 +11,18 @@
 
 #![cfg(all(feature = "client", feature = "server", feature = "testkit"))]
 
+use ocpi_kit::VersionNumber;
 use ocpi_kit::client::{ClientConfig, Conformance, OcpiClient, Outcome, Peer};
 use ocpi_kit::server::OcpiRouter;
 use ocpi_kit::testkit::{MockPeer, sample, test_cpo, test_msp, test_token};
 use ocpi_kit::transport::{PageQuery, Patch};
 use ocpi_kit::types::{DateTime, Url};
 use ocpi_kit::v2_3_0::types::Role;
-use ocpi_kit::{InterfaceRole, ModuleId, VersionNumber};
+use ocpi_kit::v2_3_0::versions::VersionDetails;
 
 struct Running {
     base: Url,
+    details: VersionDetails,
     peer: MockPeer,
     _handle: tokio::task::JoinHandle<()>,
 }
@@ -39,36 +41,48 @@ async fn start(version: VersionNumber, extra: usize) -> Running {
                 .expect("in range");
         peer.locations.put(location);
     }
-    let app = peer.mount(OcpiRouter::new(version, base.clone(), peer.token_store())).build();
+    let router = peer.mount(OcpiRouter::new(version, base.clone(), peer.token_store()));
+    let details = router.version_details();
+    let app = router.build();
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    Running { base, peer, _handle: handle }
+    Running { base, details, peer, _handle: handle }
 }
 
 fn client() -> OcpiClient {
     OcpiClient::with_config(ClientConfig::for_testing()).expect("can build a client")
 }
 
-/// A client peer pointed at the mock, with the endpoints discovery would have found.
-fn peer_at(base: &Url, version: VersionNumber) -> Peer {
-    let mut builder = Peer::builder(version, test_token("c"))
-        .versions_url(base.join("versions"))
-        .endpoint(ModuleId::Credentials, InterfaceRole::Sender, base.join("credentials"))
-        .role(test_cpo(), Role::Cpo);
-    for module in [
-        ModuleId::Locations,
-        ModuleId::Sessions,
-        ModuleId::Cdrs,
-        ModuleId::Tariffs,
-        ModuleId::Tokens,
-        ModuleId::InvoiceReconciliation,
-    ] {
-        builder = builder
-            .endpoint(module.clone(), InterfaceRole::Sender, base.join(module.as_str()))
-            .endpoint(module.clone(), InterfaceRole::Receiver, base.join("receiver").join(module.as_str()));
-    }
-    builder.build()
+/// A client peer pointed at the mock, with the endpoints its version details advertise.
+fn peer_at(server: &Running, version: VersionNumber) -> Peer {
+    Peer::builder(version, test_token("c"))
+        .versions_url(server.base.join("versions"))
+        .role(test_cpo(), Role::Cpo)
+        .endpoints_from(&server.details)
+        .build()
+}
+
+/// A CDR pushed to the Receiver interface is answered with a `Location` a partner can `GET` —
+/// built from the endpoint the request arrived at, receiver prefix included.
+#[tokio::test]
+async fn the_location_of_a_pushed_cdr_answers_a_get() {
+    let server = start(VersionNumber::V2_3_0, 0).await;
+    let peer = peer_at(&server, VersionNumber::V2_3_0);
+    let mut cdr = sample::cdr("PUSHED1").expect("valid sample");
+    cdr.country_code = test_msp().country_code;
+    cdr.party_id = test_msp().party_id;
+    let location = client()
+        .peer(&peer, test_msp())
+        .cdrs()
+        .post(&cdr)
+        .await
+        .expect("the CDR is accepted")
+        .expect("the eMSP returns the URL of the created CDR");
+    assert!(location.as_str().contains("/receiver/cdrs/"), "{location}");
+    let answer = raw(reqwest::Method::GET, &location, &serde_json::Value::Null).await;
+    assert_eq!(answer["status_code"], 1000, "{answer}");
+    assert_eq!(answer["data"]["id"], "PUSHED1");
 }
 
 #[tokio::test]
@@ -100,7 +114,7 @@ async fn the_reference_peer_passes_this_crates_own_conformance_run() {
 async fn every_seeded_module_answers_its_typed_client() {
     let server = start(VersionNumber::V2_3_0, 0).await;
     let c = client();
-    let peer = peer_at(&server.base, VersionNumber::V2_3_0);
+    let peer = peer_at(&server, VersionNumber::V2_3_0);
     let me = test_msp();
 
     let location = c.peer(&peer, me.clone()).locations().location("LOC1").await.expect("seeded");
@@ -129,7 +143,7 @@ async fn every_seeded_module_answers_its_typed_client() {
 async fn a_partner_can_push_and_the_peer_keeps_it() {
     let server = start(VersionNumber::V2_3_0, 0).await;
     let c = client();
-    let peer = peer_at(&server.base, VersionNumber::V2_3_0);
+    let peer = peer_at(&server, VersionNumber::V2_3_0);
     let me = test_msp();
 
     let mut token = sample::token("push-1").expect("valid sample");
@@ -168,7 +182,7 @@ async fn a_partner_can_push_and_the_peer_keeps_it() {
 async fn writing_under_a_party_that_is_not_yours_is_refused() {
     let server = start(VersionNumber::V2_3_0, 0).await;
     let c = client();
-    let peer = peer_at(&server.base, VersionNumber::V2_3_0);
+    let peer = peer_at(&server, VersionNumber::V2_3_0);
 
     // The mock's token store says this partner speaks for DE/ABC. Writing under NL/TNM is
     // "blocking client access to objects that do not belong to them", which is a 404.
@@ -239,7 +253,7 @@ async fn a_tariff_pushed_by_a_partner_can_be_deleted_by_its_client() {
     // The DELETE used to be mounted at a path this crate's own client never calls.
     let server = start(VersionNumber::V2_3_0, 0).await;
     let c = client();
-    let peer = peer_at(&server.base, VersionNumber::V2_3_0);
+    let peer = peer_at(&server, VersionNumber::V2_3_0);
     let me = test_msp();
 
     let mut tariff = sample::tariff("T-PUSH", "0.30").expect("valid sample");
@@ -286,7 +300,7 @@ async fn a_put_whose_body_names_another_object_than_its_path_is_a_2001() {
 async fn evse_and_connector_updates_reach_the_handler() {
     let server = start(VersionNumber::V2_3_0, 0).await;
     let c = client();
-    let peer = peer_at(&server.base, VersionNumber::V2_3_0);
+    let peer = peer_at(&server, VersionNumber::V2_3_0);
     let me = test_msp();
     let locations = c.peer(&peer, me.clone()).locations_receiver();
 
@@ -323,7 +337,7 @@ async fn evse_and_connector_updates_reach_the_handler() {
 async fn invoice_reconciliation_round_trips_all_five_operations() {
     let server = start(VersionNumber::V2_3_0, 0).await;
     let c = client();
-    let peer = peer_at(&server.base, VersionNumber::V2_3_0);
+    let peer = peer_at(&server, VersionNumber::V2_3_0);
     let me = test_msp();
     let records = c.peer(&peer, me.clone()).invoice_reconciliation_receiver();
 
@@ -360,7 +374,7 @@ async fn invoice_reconciliation_round_trips_all_five_operations() {
 async fn a_record_posted_under_another_party_is_refused() {
     let server = start(VersionNumber::V2_3_0, 0).await;
     let c = client();
-    let peer = peer_at(&server.base, VersionNumber::V2_3_0);
+    let peer = peer_at(&server, VersionNumber::V2_3_0);
 
     // The POST URL names no owner, so the router must take it from the record itself.
     let record = sample::invoice_reconciliation_record("IR-X", "INV-1", &["CDR1"]).expect("valid");
@@ -383,7 +397,7 @@ async fn a_month_of_records_is_listed_across_pages() {
         server.peer.invoice_reconciliation.put(record);
     }
     let c = client();
-    let peer = peer_at(&server.base, VersionNumber::V2_3_0);
+    let peer = peer_at(&server, VersionNumber::V2_3_0);
     let all = c
         .peer(&peer, test_msp())
         .invoice_reconciliation()

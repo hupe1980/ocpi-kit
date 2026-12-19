@@ -23,6 +23,47 @@ let tariff = sample::tariff("T1", "0.25")?;
 Every one validates and round-trips through JSON, asserted by a test — a sample that quietly
 stopped conforming would make every test built on it meaningless.
 
+`sample::start_session(response_url)` and `sample::command_result()` cover the two halves of a
+remote start.
+
+### In the 2.2.1 shape
+
+Playing a partner on the older version? `sample::v2_2_1` has every sample as a 2.2.1 object:
+
+```rust
+let session = sample::v2_2_1::session("101")?;
+let body = serde_json::to_string(&session)?; // what a 2.2.1 CPO pushes
+```
+
+Each is the canonical sample crossed by this crate's own conversion, and a test asserts the crossing
+records no loss and upgrades back to the canonical sample — so what your handler receives behind a
+2.2.1 router is exactly `sample::session("101")`.
+
+## Many different objects: `Generator`
+
+A sample is *an* object. For a property test, a load test or a fuzz seed you want many different
+ones, and the same ones again tomorrow:
+
+```rust
+use ocpi_kit::testkit::Generator;
+use ocpi_kit::{v2_2_1, v2_3_0};
+
+let mut generator = Generator::new(42);
+let location: v2_3_0::locations::Location = generator.next();
+let cdr: v2_2_1::cdrs::Cdr = generator.next();
+```
+
+Locations, Sessions, CDRs, Tariffs and Tokens, in 2.3.0 and 2.2.1. It varies identifiers, owning
+parties, coordinates, statuses, energy, times and prices, and the number of EVSEs, connectors and
+charging periods. Every draw validates, survives JSON, and crosses between the versions without
+loss; the tests check that over thousands of seeds. A CDR's energy dimensions add up to its
+`total_energy`, and its periods sit inside its start and end, because `Validate` would say so if
+they did not.
+
+The same seed draws the same objects on every platform: the state is one `u64` advanced by
+SplitMix64, with no dependency, and a test pins the sequence so a change to it is deliberate. It
+produces *valid* input only; hostile input is what the fuzz targets are for.
+
 ## In-memory stores
 
 ```rust

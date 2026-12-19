@@ -196,10 +196,6 @@ impl MockPeer {
             .invoice_reconciliation_sender(self.clone())
             .invoice_reconciliation_receiver(self.clone())
     }
-
-    fn endpoint(&self, module: &str) -> Url {
-        self.base.join(module)
-    }
 }
 
 /// `404` for an object this peer does not hold.
@@ -212,8 +208,8 @@ fn missing(what: &str, id: &str) -> OcpiError {
 // ---------------------------------------------------------------------------------------------
 
 impl LocationsSender for MockPeer {
-    async fn list(&self, query: PageQuery, _c: RequestContext) -> Handled<Page<Location>> {
-        Ok(self.locations.page(&query, &self.endpoint("locations")))
+    async fn list(&self, query: PageQuery, c: RequestContext) -> Handled<Page<Location>> {
+        Ok(self.locations.page(&query, &c.endpoint))
     }
 
     async fn location(&self, location_id: String, _c: RequestContext) -> Handled<Location> {
@@ -333,8 +329,8 @@ impl LocationsReceiver for MockPeer {
 // ---------------------------------------------------------------------------------------------
 
 impl SessionsSender for MockPeer {
-    async fn list(&self, query: PageQuery, _c: RequestContext) -> Handled<Page<Session>> {
-        Ok(self.sessions.page(&query, &self.endpoint("sessions")))
+    async fn list(&self, query: PageQuery, c: RequestContext) -> Handled<Page<Session>> {
+        Ok(self.sessions.page(&query, &c.endpoint))
     }
 
     async fn set_charging_preferences(
@@ -380,8 +376,8 @@ impl SessionsReceiver for MockPeer {
 // ---------------------------------------------------------------------------------------------
 
 impl CdrsSender for MockPeer {
-    async fn list(&self, query: PageQuery, _c: RequestContext) -> Handled<Page<Cdr>> {
-        Ok(self.cdrs.page(&query, &self.endpoint("cdrs")))
+    async fn list(&self, query: PageQuery, c: RequestContext) -> Handled<Page<Cdr>> {
+        Ok(self.cdrs.page(&query, &c.endpoint))
     }
 }
 
@@ -390,7 +386,7 @@ impl CdrsReceiver for MockPeer {
         self.cdrs.get(&cdr_id).ok_or_else(|| missing("CDR", &cdr_id))
     }
 
-    async fn post_cdr(&self, cdr: Cdr, _c: RequestContext) -> Handled<Url> {
+    async fn post_cdr(&self, cdr: Cdr, c: RequestContext) -> Handled<Url> {
         // "The eMSP returns the URL to the just created CDR object in the Location header field."
         // A CDR is immutable, so re-POSTing one is the peer's mistake, not ours to overwrite.
         if self.cdrs.get(cdr.id.as_str()).is_some() {
@@ -399,7 +395,8 @@ impl CdrsReceiver for MockPeer {
                 status_message: Some(format!("CDR {} has already been received", cdr.id)),
             });
         }
-        let url = self.endpoint("cdrs").join_segment(cdr.id.as_str());
+        // The Receiver endpoint the CDR arrived at, which is where `GET` finds it again.
+        let url = c.endpoint.join_segment(cdr.id.as_str());
         self.cdrs.put(cdr);
         Ok(url)
     }
@@ -410,8 +407,8 @@ impl CdrsReceiver for MockPeer {
 // ---------------------------------------------------------------------------------------------
 
 impl TariffsSender for MockPeer {
-    async fn list(&self, query: PageQuery, _c: RequestContext) -> Handled<Page<Tariff>> {
-        Ok(self.tariffs.page(&query, &self.endpoint("tariffs")))
+    async fn list(&self, query: PageQuery, c: RequestContext) -> Handled<Page<Tariff>> {
+        Ok(self.tariffs.page(&query, &c.endpoint))
     }
 }
 
@@ -434,8 +431,8 @@ impl TariffsReceiver for MockPeer {
 // ---------------------------------------------------------------------------------------------
 
 impl TokensSender for MockPeer {
-    async fn list(&self, query: PageQuery, _c: RequestContext) -> Handled<Page<Token>> {
-        Ok(self.tokens.page(&query, &self.endpoint("tokens")))
+    async fn list(&self, query: PageQuery, c: RequestContext) -> Handled<Page<Token>> {
+        Ok(self.tokens.page(&query, &c.endpoint))
     }
 
     async fn authorize(
@@ -492,14 +489,12 @@ impl TokensReceiver for MockPeer {
 // ---------------------------------------------------------------------------------------------
 
 impl InvoiceReconciliationSender for MockPeer {
-    async fn list(&self, query: PageQuery, _c: RequestContext) -> Handled<Page<InvoiceReconciliationRecord>> {
+    async fn list(&self, query: PageQuery, c: RequestContext) -> Handled<Page<InvoiceReconciliationRecord>> {
         // Only the records this peer issued. Records a partner pushed here are that partner's
         // invoices to us; listing them to every other partner would leak one roaming
         // relationship's billing to the next.
         let own = self.party.clone();
-        Ok(self
-            .invoice_reconciliation
-            .page_where(&query, &self.endpoint("invoicereconciliation"), |r| r.owner_party() == own))
+        Ok(self.invoice_reconciliation.page_where(&query, &c.endpoint, |r| r.owner_party() == own))
     }
 }
 

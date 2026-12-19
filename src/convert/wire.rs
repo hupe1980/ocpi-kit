@@ -351,8 +351,9 @@ impl ObjectKind {
                 },
             },
             // `CommandResponse` and `CommandResult` are unchanged; only two of the five request
-            // bodies carry a Token.
-            ModuleId::Commands if payload == Payload::Request => match segments.first() {
+            // bodies carry a Token. Those bodies arrive on the Receiver interface: the Sender
+            // interface's `{command}/{unique_id}` carries a `CommandResult`, whatever the command.
+            ModuleId::Commands if payload == Payload::Request && owned => match segments.first() {
                 Some(&"START_SESSION") => Some(Self::StartSession),
                 Some(&"RESERVE_NOW") => Some(Self::ReserveNow),
                 _ => None,
@@ -478,6 +479,16 @@ mod tests {
         assert_eq!(command("RESERVE_NOW", Payload::Request), Some(ObjectKind::ReserveNow));
         assert_eq!(command("STOP_SESSION", Payload::Request), None);
         assert_eq!(command("START_SESSION", Payload::Response), None);
+
+        // The result of a command posted to the Sender's callback is a `CommandResult`, which is
+        // unchanged; its path names the command it answers, not the object it carries.
+        for name in ["START_SESSION/1234", "RESERVE_NOW/1234"] {
+            assert_eq!(
+                ObjectKind::for_endpoint(&ModuleId::Commands, InterfaceRole::Sender, name, Payload::Request),
+                None,
+                "{name}"
+            );
+        }
     }
 
     #[test]

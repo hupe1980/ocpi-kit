@@ -15,6 +15,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use ocpi_kit::VersionNumber;
 use ocpi_kit::client::{ClientConfig, OcpiClient, Peer};
 use ocpi_kit::server::{
     AuthenticatedPeer, CallbackUrls, ChargingProfilesReceiver, ChargingProfilesSender, CommandsSender,
@@ -34,7 +35,7 @@ use ocpi_kit::v2_3_0::credentials::PartyRole;
 use ocpi_kit::v2_3_0::hub_client_info::{ClientInfo, ConnectionStatus};
 use ocpi_kit::v2_3_0::payments::{CaptureStatusCode, FinancialAdviceConfirmation, Terminal};
 use ocpi_kit::v2_3_0::types::{Price, Role};
-use ocpi_kit::{InterfaceRole, ModuleId, VersionNumber};
+use ocpi_kit::v2_3_0::versions::VersionDetails;
 
 // ---------------------------------------------------------------------------------------------
 // A party that records what it was asked, so the test can assert the request arrived intact.
@@ -333,6 +334,7 @@ fn client_info(party: &PartyRef, status: ConnectionStatus) -> ClientInfo {
 
 struct Running {
     base: Url,
+    details: VersionDetails,
     party: Party,
     _handle: tokio::task::JoinHandle<()>,
 }
@@ -355,48 +357,34 @@ async fn start() -> Running {
     );
 
     let party = Party::new();
-    let app = OcpiRouter::new(VersionNumber::V2_3_0, base.clone(), tokens)
+    let router = OcpiRouter::new(VersionNumber::V2_3_0, base.clone(), tokens)
         .charging_profiles_receiver(party.clone())
         .charging_profiles_sender(party.clone())
         .commands_sender(party.clone())
         .payments_sender(party.clone())
         .payments_receiver(party.clone())
         .hub_client_info_sender(party.clone())
-        .hub_client_info_receiver(party.clone())
-        .build();
+        .hub_client_info_receiver(party.clone());
+    let details = router.version_details();
+    let app = router.build();
 
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    Running { base, party, _handle: handle }
+    Running { base, details, party, _handle: handle }
 }
 
 fn client() -> OcpiClient {
     OcpiClient::with_config(ClientConfig::for_testing()).expect("can build a client")
 }
 
-/// A peer whose endpoints are exactly where the router mounted them.
-fn peer_at(base: &Url) -> Peer {
-    let receiver = |module: ModuleId, path: &str| (module, base.join("receiver").join(path));
-    let mut builder = Peer::builder(VersionNumber::V2_3_0, test_token("c"))
-        .versions_url(base.join("versions"))
-        .role(test_cpo(), Role::Cpo);
-    for (module, url) in [
-        (ModuleId::ChargingProfiles, base.join("chargingprofiles")),
-        (ModuleId::Payments, base.join("payments")),
-        (ModuleId::HubClientInfo, base.join("hubclientinfo")),
-        (ModuleId::Commands, base.join("commands")),
-    ] {
-        builder = builder.endpoint(module, InterfaceRole::Sender, url);
-    }
-    for (module, url) in [
-        receiver(ModuleId::ChargingProfiles, "chargingprofiles"),
-        receiver(ModuleId::Payments, "payments"),
-        receiver(ModuleId::HubClientInfo, "hubclientinfo"),
-    ] {
-        builder = builder.endpoint(module, InterfaceRole::Receiver, url);
-    }
-    builder.build()
+/// A peer whose endpoints are the ones the router advertises — what discovery would find.
+fn peer_at(server: &Running) -> Peer {
+    Peer::builder(VersionNumber::V2_3_0, test_token("c"))
+        .versions_url(server.base.join("versions"))
+        .role(test_cpo(), Role::Cpo)
+        .endpoints_from(&server.details)
+        .build()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -407,7 +395,7 @@ fn peer_at(base: &Url) -> Peer {
 async fn the_three_charging_profile_verbs_reach_their_handlers() {
     let server = start().await;
     let client = client();
-    let peer = peer_at(&server.base);
+    let peer = peer_at(&server);
     let profiles = client.peer(&peer, test_msp()).charging_profiles();
     let callbacks = CallbackUrls::new(server.base.clone());
 
@@ -505,7 +493,7 @@ async fn each_result_kind_is_routed_by_its_url_because_the_bodies_cannot_tell_th
 async fn a_cpo_can_volunteer_a_changed_active_profile() {
     let server = start().await;
     let client = client();
-    let peer = peer_at(&server.base);
+    let peer = peer_at(&server);
     client
         .peer(&peer, test_msp())
         .charging_profiles()
@@ -555,7 +543,7 @@ async fn the_payments_sender_interface_round_trips_through_one_discovered_endpoi
     // the single discovered `payments` endpoint, and the router mounts them there.
     let server = start().await;
     let client = client();
-    let peer = peer_at(&server.base);
+    let peer = peer_at(&server);
     let payments = client.peer(&peer, test_msp()).payments();
 
     let created = payments
@@ -609,7 +597,7 @@ async fn activate_is_a_static_segment_that_a_terminal_id_cannot_shadow() {
     // segment has to win, or activation silently becomes a GET of a terminal called "activate".
     let server = start().await;
     let client = client();
-    let peer = peer_at(&server.base);
+    let peer = peer_at(&server);
     let payments = client.peer(&peer, test_msp()).payments();
 
     payments
@@ -628,7 +616,7 @@ async fn the_payments_receiver_interface_uses_post_not_put() {
     // carry no owning party.
     let server = start().await;
     let client = client();
-    let peer = peer_at(&server.base);
+    let peer = peer_at(&server);
     let payments = client.peer(&peer, test_msp()).payments();
 
     let echoed = payments
@@ -657,7 +645,7 @@ async fn hub_client_info_round_trips_without_routing_headers() {
     // A configuration module: "routing headers SHALL NOT be used with these modules."
     let server = start().await;
     let client = client();
-    let peer = peer_at(&server.base);
+    let peer = peer_at(&server);
     let hub_info = client.peer(&peer, test_msp()).hub_client_info();
 
     let mut listed = hub_info.list(PageQuery::new()).expect("the peer implements the Sender interface");
@@ -684,7 +672,7 @@ async fn client_info_is_about_a_party_the_caller_does_not_have_to_own() {
     // eMSP; the object is about the CPO.
     let server = start().await;
     let client = client();
-    let peer = peer_at(&server.base);
+    let peer = peer_at(&server);
     let other = PartyRef::new("DE", "XYZ").expect("a valid party");
 
     let info = client

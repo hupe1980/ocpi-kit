@@ -6,8 +6,54 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.11.0] — 2026-12-19
+
+Every interface answers where the version details say it is, and a hub checks who a routed
+message is from.
+
+### Fixed
+
+- **Commands Receiver unreachable.** It was advertised at `{base}/receiver/commands` and mounted at
+  `{base}/commands`, so a partner following the version details got `404` for every command. It is
+  now mounted where it is advertised. The Sender's result callback stays at
+  `{base}/commands/{command}/{unique_id}`, where `CallbackUrls::command_result` points.
+- On a router published as OCPI 2.2.1, a `CommandResult` posted to the callback for
+  `START_SESSION` or `RESERVE_NOW` was translated as that command and refused with `2001`. Command
+  bodies are translated on the Receiver interface only.
+- `MockPeer` answered a pushed CDR with a `Location` missing the receiver prefix, which answered
+  `404`.
+- A receiver prefix written with slashes (`"/emsp/"`) was advertised correctly but not recognised
+  by the 2.2.1 translation, and an empty one (`""`) split the router from its own checks. Both
+  are normalised once, by `ServerConfig::receiver_prefix`.
+
+### Changed
+
+- **Breaking (wire):** the Commands Receiver moves under the receiver prefix. A partner that
+  follows the version details needs nothing; delete any rewrite you put in front of the router to
+  reach `{base}/commands/…`. With `one_router_per_role()` nothing moves.
+- **Breaking:** `RequestContext` has a new public field, `endpoint`.
+- `AuthState` is implemented for `OcpiState` and for any `Arc<T: AuthState>`, so `Auth` works with
+  a hub's own `State<Arc<Hub>>`.
+- Every route is mounted through the rule that builds its advertised URL, so a route outside its
+  endpoint cannot be written. A test calls every advertised endpoint of every module under four
+  router layouts.
+- The `testkit` feature enables `convert`.
+
 ### Added
 
+- `Forwardable::from_request`: a hub's incoming request, ready for `Forwarder`, in one call. It
+  classifies module and interface with the router's own receiver-prefix rule and refuses what must
+  not be relayed: an `OCPI-from` the authenticated platform did not register (`2001`), a missing
+  `OCPI-from`, a configuration module, and token A (`401`).
+- `OcpiReply::from_envelope`: answer with the envelope the receiving party returned.
+- `RequestContext::endpoint`: the advertised URL of the interface a request arrived at. Build a
+  `Location` or a paging base from it.
+- `OcpiRouter::version_details()`: what the router will advertise, before it is built.
+- `ServerConfig::receiver_prefix()`: the prefix as it appears in a path.
+- `testkit::sample::v2_2_1`: every sample in the 2.2.1 shape, derived from the canonical one with
+  nothing lost; `sample::start_session` and `sample::command_result`.
+- `testkit::Generator`: a seeded, deterministic, dependency-free source of valid Locations,
+  Sessions, CDRs, Tariffs and Tokens in 2.3.0 and 2.2.1 (`Generator::new(seed).next::<T>()`).
 - `lint` reports `price_limit_tax_against_base`: a `min_price` or `max_price` whose `after_taxes`
   taxes a zero amount or runs against the sign of `before_taxes`. A binding limit is billed as
   published, so the breakdown repeats it.
@@ -550,6 +596,10 @@ extract the specification's own examples into the round-trip suite.
 
 Name reservation. No functionality.
 
+[Unreleased]: https://github.com/hupe1980/ocpi-kit/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.10.0...v0.11.0
+[0.10.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.9.0...v0.10.0
+[0.9.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.5.0...v0.6.0

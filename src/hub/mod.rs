@@ -1,5 +1,12 @@
 //! A roaming hub: routing, broadcast push, open routing, GET All, and version bridging.
 //!
+//! # Ingress
+//!
+//! [`Forwardable::from_request`] turns an authenticated request into what [`Forwarder`] relays,
+//! classified by the router's own receiver-prefix rule. It refuses an `OCPI-from` the platform did
+//! not register, a missing `OCPI-from`, configuration modules and token A, so nothing unchecked is
+//! relayed in another party's name.
+//!
 //! # The four routing arrangements
 //!
 //! A hub can tell which one it is looking at from the headers and the method alone, which is what

@@ -77,6 +77,15 @@ impl<T> OcpiReply<T> {
         }
     }
 
+    /// A reply carrying an envelope as it is, answered with HTTP 200.
+    ///
+    /// For a hub answering with what the receiving party returned: the status code, message and
+    /// data pass through unchanged.
+    #[must_use]
+    pub fn from_envelope(envelope: OcpiResponse<T>) -> Self {
+        Self { envelope, http_status: HttpStatus::OK, ids: None, routing: None, extra: HeaderMap::new() }
+    }
+
     /// Attaches the request and correlation IDs of the request being answered.
     #[must_use]
     pub fn with_ids(mut self, ids: RequestIds) -> Self {

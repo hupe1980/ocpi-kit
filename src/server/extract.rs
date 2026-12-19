@@ -21,6 +21,13 @@ pub struct RequestContext {
     pub ids: RequestIds,
     /// The routing headers, when the module is a functional one and the peer sent them.
     pub routing: Option<RoutingHeaders>,
+    /// The URL of the endpoint this request arrived at, exactly as the version details advertise
+    /// it — `https://…/2.3.0/receiver/cdrs` for a CDR pushed to the Receiver interface.
+    ///
+    /// Build what you hand back from it rather than from configuration: the `Location` of a
+    /// created CDR (`endpoint.join_segment(&cdr.id)`), or the base of a pagination `Link`. It is
+    /// then right under any receiver prefix and any base URL the router was published at.
+    pub endpoint: crate::types::Url,
 }
 
 impl RequestContext {
@@ -286,6 +293,16 @@ pub trait AuthState: Send + Sync {
     fn tokens(&self) -> &dyn TokenStore;
     /// The interoperability profile to parse the `Authorization` header with.
     fn quirks(&self) -> &Quirks;
+}
+
+/// Shared state authenticates like the state it shares, so `State<Arc<MyHub>>` works.
+impl<T: AuthState + ?Sized> AuthState for std::sync::Arc<T> {
+    fn tokens(&self) -> &dyn TokenStore {
+        (**self).tokens()
+    }
+    fn quirks(&self) -> &Quirks {
+        (**self).quirks()
+    }
 }
 
 /// What [`Page`] needs from the router's state.
