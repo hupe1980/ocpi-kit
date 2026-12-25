@@ -6,6 +6,74 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.12.0] — 2026-12-25
+
+OCPI 2.1.1 partners are served and called from the canonical model, one router serves every
+version, and a card uid no longer reaches the client's telemetry.
+
+### Migrating
+
+```rust
+// before
+let app = OcpiRouter::new(VersionNumber::V2_3_0, base.join("2.3.0"), tokens).…build();
+// after: the root, not the version base; `{root}/versions` is answered too
+let app = OcpiRouter::new(root, tokens).versions([VersionNumber::V2_3_0, VersionNumber::V2_2_1]).…build();
+```
+
+- Two routers nested by hand become one `.versions([..])` call. Remove your own `/versions` route.
+- `router.version_details()` takes the version and returns an `Option`.
+- A token-store entry's `AuthenticatedPeer::version` is now enforced: set it to the version the
+  partner registered.
+- `ObjectKind::patch_crosses_unchanged` is gone; call `ObjectKind::patch`.
+- A span filter that hid `ocpi_kit::client::http` to keep uids out of logs can go.
+
+### Fixed
+
+- **A card uid in client telemetry.** A Tokens URL ends in the uid. The `url.full` span field, the
+  retry log line and the `UrlRefused`, `NotFound` and `MethodNotAllowed` errors now show a URL up
+  to its module endpoint (`…/tokens/…`); a redirect target is shown by its origin.
+- **Negotiation selected a version it could not register in.** With `v2_1_1` enabled,
+  `select_best` picked 2.1.1 and `register` failed. Negotiation now selects only versions this
+  build can translate.
+- **A partner could call a version it did not register.** Its body was then read in the wrong
+  shape. A functional request to another version's endpoints is refused with `2001`, naming both;
+  versions, details and credentials stay reachable.
+- **Version details listed modules the version does not have.** A 2.2.1 router with Invoice
+  Reconciliation or Payments mounted advertised them; they are now served in 2.3.0 only.
+- **The conformance runner held every peer to the 2.3.0 model.** Objects are now validated against
+  the version being checked, and a 2.1.1 peer can be checked at all.
+
+### Added
+
+- **OCPI 2.1.1 at the edge** (`v2_1_1` feature). `OcpiRouter::serve_2_1_1_as(party_role)` serves
+  it; `Registration` negotiates it and `Peer::acting_as` records the role you registered in.
+  Flat credentials, objects without an owner, endpoints without a role, `auth_id`, a CDR with a
+  whole Location, the callback as a `CommandResponse`, integer `reservation_id`, the unencoded
+  token and the missing routing headers are translated. Values the crossing assumes are in the
+  loss account with a reason starting `assumed`; what has no honest form is refused.
+- `convert::legacy::Parties`, `ObjectKind::bridge_with` and `BridgeError::{PartiesRequired,
+  Refused}` for crossing 2.1.1 yourself; `bridgeable_without_parties`.
+- **One router for every version**: `OcpiRouter::new(root, tokens)`, `.versions([..])`, one
+  `/versions`, each version under `/{version}`. `CallbackUrls::for_version`.
+- `RequestContext::lossy`: what translating the request lost or assumed.
+- **Merge patches cross field by field**: `ObjectKind::patch`. A Session's `total_cost` and the
+  fields 2.1.1 names differently are translated instead of refused.
+- `OcpiRequest::within` and `shown_url`.
+- **Testkit:** `sample::v2_1_1`; `Generator` draws 2.1.1 objects; `Generator::hostile::<T>()` and
+  `Generator::mutate` break one field of a valid document and return the `Mutation` and the strict
+  `Verdict`; `MockPeer::router(&versions)` and `token_store_for`.
+- `ocpi serve-mock --version` may be repeated, and accepts `2.1.1`.
+- `ocpi versions`, `pull` and `conformance` take `--version`, and `Conformance::with_version`: the
+  version the token is registered in, when that is not the newest one offered.
+
+### Changed
+
+- **Breaking:** `OcpiRouter::new` takes the root URL and no version; see *Migrating*.
+- **Breaking:** `RequestContext` has a new public field, `lossy`.
+- **Breaking:** the client refuses to send an OCPI 2.1.1 peer what that version does not have
+  (`CANCEL_RESERVATION`, charging preferences) with `Unsupported`, before anything leaves.
+- A hub still refuses 2.1.1: its objects name no owner and it has no routing headers.
+
 ## [0.11.0] — 2026-12-19
 
 Every interface answers where the version details say it is, and a hub checks who a routed
@@ -596,7 +664,8 @@ extract the specification's own examples into the round-trip suite.
 
 Name reservation. No functionality.
 
-[Unreleased]: https://github.com/hupe1980/ocpi-kit/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/hupe1980/ocpi-kit/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.8.0...v0.9.0

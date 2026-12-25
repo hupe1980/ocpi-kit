@@ -171,8 +171,9 @@ impl<'a, T: DeserializeOwned> PageStream<'a, T> {
 
     async fn fetch(&mut self, url: Url) -> Result<(), OcpiError> {
         let offset = offset_of(&url);
-        let request =
-            OcpiRequest::new(Method::GET, url.clone(), self.module.clone()).routed(self.routing.clone());
+        let request = self.peer.placed(
+            OcpiRequest::new(Method::GET, url.clone(), self.module.clone()).routed(self.routing.clone()),
+        );
         let page = self.page(&request).await?;
         self.pages += 1;
 
@@ -212,8 +213,9 @@ impl<'a, T: DeserializeOwned> PageStream<'a, T> {
             .transport
             .send_page::<serde_json::Value>(request, self.peer.token(), self.peer.quirks())
             .await?;
-        let converted = kind
-            .bridge(theirs, &crate::CANONICAL_VERSION, serde_json::Value::Array(page.items))
+        let converted = self
+            .peer
+            .inbound(kind, serde_json::Value::Array(page.items))
             .map_err(|e| OcpiError::Decode { path: "/".to_owned(), message: e.to_string() })?;
         let items = serde_path_to_error::deserialize(converted.value).map_err(|e| OcpiError::Decode {
             path: e.path().to_string(),

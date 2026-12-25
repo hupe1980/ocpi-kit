@@ -20,7 +20,7 @@ envelope OCPI messages without pulling in an HTTP stack.
 |---|---|---|
 | `v2_3_0` | — | the OCPI 2.3.0 **edition 2** wire model, 60 objects, Payments and Invoice Reconciliation included. The canonical model of this crate |
 | `v2_2_1` | `v2_3_0` | the OCPI 2.2.1 wire model, 53 objects, defined as a delta |
-| `v2_1_1` | `v2_3_0` | the OCPI 2.1.1 wire model, 33 objects, for legacy peers |
+| `v2_1_1` | `v2_3_0` | the OCPI 2.1.1 wire model, 33 objects; with `client` or `server`, 2.1.1 partners are served and called |
 | `bookings` | `v2_3_0` | the Bookings module of the 2.3.0 `bookings` release branch, and the fields it adds to core objects |
 | `transport` | — | envelope, status codes, headers, credentials tokens, pagination, routing, PATCH |
 | `client` | `transport`, `v2_3_0`, `convert`, `reqwest`, `tokio` | async client and the registration handshake |
@@ -60,7 +60,7 @@ Two questions that look alike and are not:
 
 * `VersionNumber::is_supported()` — does this build have a **wire model** for that version?
 * `convert::wire::bridgeable(&from, &to)` — can this build carry a **document between** two of
-  them? Only 2.2.1 ↔ 2.3.0; OCPI 2.1.1 is modelled and deliberately not bridged. See [Versions and conversion](@/docs/concepts/versions.md).
+  them? 2.2.1 ↔ 2.3.0 always, and 2.1.1 with the `v2_1_1` feature. See [Versions and conversion](@/docs/concepts/versions.md).
 
 ## Minimum supported Rust version
 

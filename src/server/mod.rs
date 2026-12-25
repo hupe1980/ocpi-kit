@@ -4,7 +4,6 @@
 //! use std::sync::Arc;
 //! use ocpi_kit::server::{InMemoryTokenStore, OcpiRouter};
 //! use ocpi_kit::types::Url;
-//! use ocpi_kit::VersionNumber;
 //!
 //! # async fn serve(
 //! #     credentials: impl ocpi_kit::server::CredentialsHandler,
@@ -12,11 +11,8 @@
 //! # ) -> Result<(), Box<dyn std::error::Error>> {
 //! let tokens = Arc::new(InMemoryTokenStore::new());
 //!
-//! let app = OcpiRouter::new(
-//!         VersionNumber::V2_3_0,
-//!         Url::new("https://cpo.example.com/ocpi/cpo/2.3.0")?,
-//!         tokens,
-//!     )
+//! // Answers `/ocpi/cpo/versions`, and every module under `/ocpi/cpo/2.3.0`.
+//! let app = OcpiRouter::new(Url::new("https://cpo.example.com/ocpi/cpo")?, tokens)
 //!     .credentials(credentials)
 //!     .locations_sender(locations)
 //!     .build();

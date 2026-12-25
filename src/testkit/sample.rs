@@ -4,8 +4,9 @@
 //! this module's own tests, so a test that starts from one of these is starting from something
 //! conformant.
 //!
-//! The functions here build the canonical 2.3.0 objects; [`v2_2_1`] has the same samples in the
-//! 2.2.1 shape, for a test that plays a partner on the older version. For many *different* valid
+//! The functions here build the canonical 2.3.0 objects; [`v2_2_1`] and, with the `v2_1_1`
+//! feature, [`v2_1_1`] have the same samples in the older shapes, for a test that plays a partner
+//! on an older version. For many *different* valid
 //! objects, use a [`Generator`](super::Generator).
 
 use crate::types::{CiString, DateTime, Extensions, InvalidString, Number, Url};
@@ -388,10 +389,104 @@ pub mod v2_2_1 {
     }
 }
 
+/// The same samples as OCPI 2.1.1 writes them: what a partner still on 2.1.1 sends and expects.
+///
+/// Each is the canonical sample crossed the way the edge crosses it, so a 2.1.1 object names no
+/// owner, a Token has an `auth_id`, and a Session and a CDR embed the sample Location.
+///
+/// ```
+/// use ocpi_kit::testkit::sample;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let token = sample::v2_1_1::token("012345678")?;
+/// let body = serde_json::to_string(&token)?; // what a 2.1.1 eMSP pushes
+/// # assert!(body.contains("\"auth_id\""));
+/// # Ok(())
+/// # }
+/// ```
+#[cfg(feature = "v2_1_1")]
+#[cfg_attr(docsrs, doc(cfg(feature = "v2_1_1")))]
+pub mod v2_1_1 {
+    use serde_json::Value;
+
+    use crate::convert::legacy::Parties;
+    use crate::convert::wire::ObjectKind;
+    use crate::testkit::{test_cpo, test_msp};
+    use crate::types::InvalidString;
+    use crate::v2_1_1 as old;
+    use crate::{CANONICAL_VERSION, VersionNumber};
+
+    fn crossed<T: serde::de::DeserializeOwned>(kind: ObjectKind, new: &impl serde::Serialize) -> T {
+        let parties =
+            if kind == ObjectKind::Token { Parties::emsp(test_msp()) } else { Parties::cpo(test_cpo()) };
+        let new = serde_json::to_value(new).expect("a sample serialises");
+        let old = kind
+            .bridge_with(&CANONICAL_VERSION, &VersionNumber::V2_1_1, new, Some(&parties))
+            .unwrap_or_else(|e| panic!("the sample {kind} has a 2.1.1 form: {e}"));
+        serde_json::from_value(embed(kind, old.value)).expect("a crossed sample is a 2.1.1 object")
+    }
+
+    /// A 2.1.1 Session and CDR carry the Location itself, not a reference to it.
+    fn embed(kind: ObjectKind, mut value: Value) -> Value {
+        if matches!(kind, ObjectKind::Session | ObjectKind::Cdr) {
+            value["location"] =
+                serde_json::to_value(location("LOC1").expect("a valid sample")).unwrap_or_default();
+        }
+        value
+    }
+
+    macro_rules! crossed {
+        ($($(#[$doc:meta])* $name:ident($($arg:ident: $ty:ty),*) -> $kind:ident, $out:ty;)*) => {$(
+            $(#[$doc])*
+            ///
+            /// # Errors
+            ///
+            /// As the canonical sample of the same name.
+            pub fn $name($($arg: $ty),*) -> Result<$out, InvalidString> {
+                Ok(crossed(ObjectKind::$kind, &super::$name($($arg),*)?))
+            }
+        )*};
+    }
+
+    crossed! {
+        /// [`super::connector`] in the 2.1.1 shape.
+        connector(id: &str) -> Connector, old::locations::Connector;
+        /// [`super::evse`] in the 2.1.1 shape.
+        evse(uid: &str) -> Evse, old::locations::Evse;
+        /// [`super::location`] in the 2.1.1 shape.
+        location(id: &str) -> Location, old::locations::Location;
+        /// [`super::token`] in the 2.1.1 shape, owned by [`test_msp`].
+        token(uid: &str) -> Token, old::tokens::Token;
+        /// [`super::tariff`] in the 2.1.1 shape.
+        tariff(id: &str, price_per_kwh: &str) -> Tariff, old::tariffs::Tariff;
+        /// [`super::session`] in the 2.1.1 shape, at the sample Location.
+        session(id: &str) -> Session, old::sessions::Session;
+        /// [`super::cdr`] in the 2.1.1 shape, at the sample Location.
+        cdr(id: &str) -> Cdr, old::cdrs::Cdr;
+        /// [`super::credentials`] in the 2.1.1 shape: one party, no roles.
+        credentials(token: &str, versions_url: &str) -> Credentials, old::credentials::Credentials;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::Validate;
+
+    #[cfg(feature = "v2_1_1")]
+    #[test]
+    fn every_2_1_1_sample_is_conformant() {
+        v2_1_1::connector("1").unwrap().validate().unwrap();
+        v2_1_1::evse("3256").unwrap().validate().unwrap();
+        v2_1_1::location("LOC1").unwrap().validate().unwrap();
+        v2_1_1::tariff("T1", "0.25").unwrap().validate().unwrap();
+        v2_1_1::session("101").unwrap().validate().unwrap();
+        v2_1_1::cdr("CDR1").unwrap().validate().unwrap();
+        v2_1_1::credentials("secret", "https://e.com/ocpi/versions").unwrap().validate().unwrap();
+        let token = v2_1_1::token("012345678").unwrap();
+        token.validate().unwrap();
+        assert_eq!(token.auth_id.as_str(), "DE8ACC12E46L89");
+    }
 
     #[test]
     fn every_sample_object_is_conformant() {

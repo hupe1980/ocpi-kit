@@ -32,7 +32,7 @@ $ ocpi versions https://cpo.example.com/ocpi/versions
 ```
 
 Fetches the peer's version list and the details of the newest version this build has in common
-with it, printing every endpoint, its role and its URL. This is the fastest way to find out why a
+with it, or of `--version`, printing every endpoint, its role and its URL. This is the fastest way to find out why a
 handshake is failing.
 
 ## `pull` — crawl a Sender list endpoint
@@ -45,7 +45,7 @@ $ ocpi pull payment-terminals https://ptp.example.com/ocpi/versions
 
 Follows every `Link: rel="next"` header to the end and prints the objects, one JSON document per
 line, so the output pipes into `jq`. `--since` filters by `date_from`, `--limit` sets the page size,
-`--max` stops early, and `--from NL/TNM` sets the party sent in the `OCPI-from-*` headers.
+`--max` stops early, `--version` names the version your token is registered in, and `--from NL/TNM` sets the party sent in the `OCPI-from-*` headers.
 
 Modules: `locations`, `sessions`, `cdrs`, `tariffs`, `tokens`, `hub-client-info`,
 `invoice-reconciliation`, `payment-terminals` and `financial-advice-confirmations`. The last two
@@ -126,15 +126,16 @@ $ ocpi conformance https://cpo.example.com/ocpi/versions
 
 Drives the peer through discovery, the transport rules, authentication and one page of every
 Sender interface it offers, and prints a report naming the specification anchor behind each check.
-Read-only, and non-zero on failure so it drops into CI as a partner-integration gate. See
+Read-only, and non-zero on failure so it drops into CI as a partner-integration gate. `--version`
+checks the version your token is registered in when that is not the newest one offered. See
 [Conformance](@/docs/layers/conformance.md).
 
 ## `serve-mock` — a conformant peer to integrate against
 
 ```console
 $ ocpi serve-mock                                   # a CPO on 127.0.0.1:8080, one of each object
-$ ocpi serve-mock --role emsp --version 2.2.1
-$ ocpi serve-mock --bind 0.0.0.0:8080 --base-url https://mock.internal/ocpi/cpo/2.3.0
+$ ocpi serve-mock --role emsp --version 2.3.0 --version 2.2.1 --version 2.1.1
+$ ocpi serve-mock --bind 0.0.0.0:8080 --base-url https://mock.internal/ocpi
 ```
 
 The other side of an integration, on a socket: an endpoint that paginates, applies `date_from`,
@@ -142,8 +143,10 @@ refuses a write under the wrong party, answers `2004` for an unknown token and r
 with no `last_updated`. It runs [`testkit::MockPeer`](@/docs/layers/testkit.md), which the test
 suite holds to this crate's own [conformance runner](@/docs/layers/conformance.md).
 
-`--version 2.2.1` serves 2.2.1 bytes from the same handlers —
-[one model, every version](@/docs/concepts/versions.md).
+`--version` may be repeated: each version is served in its own wire format under `/{version}`,
+from the same handlers, behind one `/versions` —
+[one model, every version](@/docs/concepts/versions.md). The start-up lines print the token
+registered in each.
 
 It mounts the six object modules — Invoice Reconciliation among them — on both interfaces plus
 `credentials`. Commands, Charging
@@ -154,7 +157,7 @@ mounted.
 $ ocpi serve-mock &
 $ ocpi --insecure conformance http://127.0.0.1:8080/versions --token test-token-c
 …
-45 passed, 0 failed, 0 warnings, 5 skipped
+51 passed, 0 failed, 0 warnings, 9 skipped
 ```
 
 ## `schema` — JSON Schema for non-Rust partners

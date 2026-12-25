@@ -51,9 +51,15 @@ answers `GET {locations}` with 2.2.1 Locations and what arrives here is a
 2.3.0 made `Tariff.tax_included` required and 2.2.1 does not have it, so without the translation a
 typed pull from most peers in the field fails on the first object. The handshake is bridged too.
 
-A field that cannot cross down logs a `tracing` warning with its JSON Pointer; a `PATCH` writing a
-field the versions disagree about is refused before it is sent, with the spec's GET → PUT recovery.
-See [Versions and conversion](@/docs/concepts/versions.md).
+A partner on **OCPI 2.1.1** works the same way (`v2_1_1` feature). `select_best` only picks a
+version this build can translate, the handshake sends flat credentials and the token as 2.1.1
+writes it, and the `Peer` remembers which role you registered in, because a 2.1.1 object does not
+say who owns it. Rebuilding a `Peer` from storage? `Peer::builder(..).acting_as(my_party, role)`.
+
+A field that cannot cross logs its JSON Pointer through `tracing` — a warning for 2.2.1, `debug` for
+2.1.1, where every object loses something. A `PATCH` is translated field by field, and refused
+before it is sent when a field cannot cross alone. See
+[Versions and conversion](@/docs/concepts/versions.md).
 
 `ModuleClient`'s own `get`/`put`/`post`/`patch`/`list` are the escape hatch: they decode exactly the
 type you name and translate nothing.
@@ -164,8 +170,10 @@ uncorrelated offset and the behaviour is reproducible in tests.
 * **It validates what it sends.** On by default, so a non-conformant object is caught here rather
   than at the partner's support desk.
 * **It only retries `GET`.** Never a POST, PUT or PATCH, for the reason above.
-* **It never logs the token.** Spans carry the request and correlation IDs and the routing parties;
-  the token redacts itself in any case.
+* **It never logs the token, or a card.** Spans carry the request and correlation IDs and the
+  routing parties. A URL is shown up to its module endpoint — `…/tokens/…` — in spans, log lines
+  and errors, because an OCPI object URL ends in identifiers and a Tokens URL in a card uid.
+  `OcpiRequest::shown_url()` is that form.
 
 ## Checking a partner
 

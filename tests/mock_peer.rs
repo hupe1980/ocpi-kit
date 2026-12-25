@@ -631,7 +631,8 @@ async fn a_redirect_to_another_origin_is_refused_and_never_reaches_the_target() 
     let error = discover(&client(), &peer).await.expect_err("refused");
     let OcpiError::UrlRefused { url, reason } = &error else { panic!("expected UrlRefused, got {error:?}") };
     assert!(reason.contains("leaves the origin"), "{reason}");
-    assert!(url.ends_with("/latest/meta-data/") && !url.contains("secret"), "{url}");
+    // The target is named by its origin: a path is where an OCPI URL carries identifiers.
+    assert_eq!(*url, format!("{}/…", internal.uri()));
     assert!(!error.is_transient(), "a refusal is not retried");
 }
 
@@ -854,16 +855,100 @@ mod results {
         assert!(error.is_transient(), "{error:?}");
     }
 
+    /// OCPI 2.1.1 has no `CommandResult`: the Charge Point's answer is a second
+    /// `CommandResponse`, sent with the token as issued and no routing headers.
+    #[cfg(feature = "v2_1_1")]
     #[tokio::test]
-    async fn a_2_1_1_peer_is_told_it_has_no_command_result() {
-        let peer = Peer::builder(VersionNumber::V2_1_1, test_token("e")).role(test_msp(), Role::Emsp).build();
-        let url = Url::new("https://emsp.example.com/cb").expect("valid");
-        let error = client()
-            .peer(&peer, test_cpo())
-            .commands()
-            .post_result(&url, &CommandResult::new(CommandResultType::Accepted))
-            .await
-            .expect_err("2.1.1 has no CommandResult");
-        assert!(matches!(error, OcpiError::Unsupported(_)), "{error:?}");
+    async fn a_2_1_1_emsp_is_sent_the_result_as_a_command_response() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/commands/START_SESSION/42"))
+            .and(header("Authorization", "Token test-token-e"))
+            .and(wiremock::matchers::body_json(serde_json::json!({"result": "REJECTED"})))
+            .respond_with(acknowledged())
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let peer = Peer::builder(VersionNumber::V2_1_1, test_token("e"))
+            .role(test_msp(), Role::Emsp)
+            .acting_as(test_cpo(), Role::Cpo)
+            .build();
+        let url = base(&server).join("commands/START_SESSION/42");
+        // `EVSE_OCCUPIED` is not a 2.1.1 answer; the nearest one it has is `REJECTED`.
+        let result = CommandResult::new(CommandResultType::EvseOccupied);
+        client().peer(&peer, test_cpo()).commands().post_result(&url, &result).await.expect("acknowledged");
+        let sent = &server.received_requests().await.expect("recorded")[0];
+        assert!(!sent.headers.contains_key("OCPI-from-party-id"), "2.1.1 has no routing headers");
+    }
+
+    /// Commands to a 2.1.1 CPO: an integer `reservation_id`, a flat token, an answer without a
+    /// `timeout`; and nothing is sent that 2.1.1 cannot say.
+    #[cfg(feature = "v2_1_1")]
+    #[tokio::test]
+    async fn a_2_1_1_cpo_is_sent_commands_it_can_read_and_no_others() {
+        use ocpi_kit::testkit::sample;
+        use ocpi_kit::types::CiString;
+        use ocpi_kit::v2_3_0::commands::{CancelReservation, Command, CommandResponseType, ReserveNow};
+        use ocpi_kit::v2_3_0::sessions::{ChargingPreferences, ProfileType};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/commands/RESERVE_NOW"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status_code": 1000, "timestamp": "2024-03-01T10:00:00Z", "data": {"result": "ACCEPTED"},
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let peer = Peer::builder(VersionNumber::V2_1_1, test_token("c"))
+            .role(test_cpo(), Role::Cpo)
+            .acting_as(test_msp(), Role::Emsp)
+            .endpoint(ModuleId::Commands, InterfaceRole::Sender, base(&server).join("commands"))
+            .endpoint(ModuleId::Sessions, InterfaceRole::Sender, base(&server).join("sessions"))
+            .build();
+        let c = client();
+        let cpo = c.peer(&peer, test_msp());
+        let callback = Url::new("https://emsp.example.com/commands/1").expect("valid");
+        let reserve = |id: &str| {
+            let start = sample::start_session(callback.clone()).expect("a valid sample");
+            Command::ReserveNow(Box::new(
+                ReserveNow::builder()
+                    .response_url(callback.clone())
+                    .token(start.token)
+                    .expiry_date(sample::timestamp())
+                    .reservation_id(CiString::<36>::new(id).expect("a valid id"))
+                    .location_id(CiString::<36>::new("LOC1").expect("a valid id"))
+                    .build(),
+            ))
+        };
+
+        let answer = cpo.commands().send(&reserve("42")).await.expect("accepted");
+        assert_eq!(answer.result, CommandResponseType::Accepted);
+        assert!(answer.timeout > 0, "2.1.1 names no timeout, so one is assumed");
+        let sent = &server.received_requests().await.expect("recorded")[0];
+        let body: serde_json::Value = serde_json::from_slice(&sent.body).expect("JSON");
+        assert_eq!(body["reservation_id"], 42, "{body}");
+        assert!(
+            body["token"].get("auth_id").is_some() && body["token"].get("contract_id").is_none(),
+            "{body}"
+        );
+
+        // No honest 2.1.1 form, so nothing leaves: `expect(1)` above holds for all of these.
+        let cancel = CancelReservation {
+            response_url: callback.clone(),
+            reservation_id: "42".parse().expect("a valid id"),
+            extensions: ocpi_kit::types::Extensions::default(),
+        };
+        let preferences = ChargingPreferences::builder().profile_type(ProfileType::Regular).build();
+        for refused in [
+            cpo.commands().send(&reserve("R-42")).await.map(drop),
+            cpo.commands().send(&Command::CancelReservation(cancel)).await.map(drop),
+            cpo.sessions().set_charging_preferences("S1", &preferences).await.map(drop),
+        ] {
+            let error = refused.expect_err("refused");
+            assert!(matches!(error, OcpiError::Unsupported(_)), "{error:?}");
+        }
+        assert_eq!(server.received_requests().await.expect("recorded").len(), 1);
     }
 }

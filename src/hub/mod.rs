@@ -110,7 +110,7 @@ pub fn bridge(sender: &VersionNumber, receiver: &VersionNumber) -> Bridge {
     }
     // Whether the *models* exist is not the question; whether the *conversions* do is. A build
     // with `v2_1_1` on models 2.1.1 perfectly well and still cannot carry an object out of it.
-    if !crate::convert::wire::bridgeable(sender, receiver) {
+    if !crate::convert::wire::bridgeable_without_parties(sender, receiver) {
         return Bridge::Unsupported;
     }
     if receiver.release_rank() > sender.release_rank() { Bridge::Upgrade } else { Bridge::Downgrade }

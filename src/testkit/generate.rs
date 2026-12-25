@@ -24,8 +24,8 @@
 //!
 //! It is deterministic and dependency-free: the state is one `u64` advanced by SplitMix64. It
 //! varies identifiers, parties, quantities, times, statuses and the number of EVSEs, connectors
-//! and charging periods; it does not try every optional field. It is a source of *valid* input —
-//! hostile input is the fuzz targets' job.
+//! and charging periods; it does not try every optional field. For a valid object broken in one
+//! place, see [`Generator::hostile`].
 
 use crate::convert::Downgrade;
 use crate::types::{CiString, DateTime, Number};
@@ -40,7 +40,8 @@ use super::sample;
 
 /// A deterministic source of valid OCPI objects.
 ///
-/// Draw with [`next`](Self::next), naming the type: every [`Generate`] type in 2.3.0 and 2.2.1.
+/// Draw with [`next`](Self::next), naming the type: every [`Generate`] type, in each version this
+/// build models.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Generator {
     state: u64,
@@ -48,8 +49,9 @@ pub struct Generator {
 
 /// An object a [`Generator`] can draw.
 ///
-/// Implemented for the Location, Session, CDR, Tariff and Token of OCPI 2.3.0 and 2.2.1. A 2.2.1
-/// object is the 2.3.0 one drawn from the same state, crossed to the older shape.
+/// Implemented for the Location, Session, CDR, Tariff and Token of OCPI 2.3.0, 2.2.1 and (with the
+/// `v2_1_1` feature) 2.1.1. An older object is the 2.3.0 one drawn from the same state, crossed
+/// to the older shape.
 pub trait Generate: Sized {
     /// Draws one value, advancing `generator`.
     fn generate(generator: &mut Generator) -> Self;
@@ -97,7 +99,7 @@ impl Generator {
         low + self.below(high - low + 1)
     }
 
-    fn pick<T: Clone>(&mut self, items: &[T]) -> T {
+    pub(super) fn pick<T: Clone>(&mut self, items: &[T]) -> T {
         // Every list passed here is a non-empty constant.
         let at = usize::try_from(self.below(items.len() as u64)).unwrap_or(0);
         items[at].clone()
@@ -345,6 +347,70 @@ downgraded! {
     Cdr => crate::v2_2_1::cdrs::Cdr,
 }
 
+/// The 2.1.1 objects: the canonical draw, crossed to the 2.1.1 shape as the edge crosses it.
+///
+/// A 2.1.1 object names no owner, so the draw's party is lost on the way; a Session and a CDR
+/// embed a drawn Location, as OCPI 2.1.1 has them.
+#[cfg(feature = "v2_1_1")]
+mod legacy {
+    use serde_json::Value;
+
+    use super::{Cdr, Generate, Generator, Location, Session, Tariff, Token};
+    use crate::convert::legacy::Parties;
+    use crate::convert::wire::ObjectKind;
+    use crate::types::PartyRef;
+    use crate::v2_1_1 as old;
+    use crate::{CANONICAL_VERSION, VersionNumber};
+
+    fn crossed<New: Generate + serde::Serialize>(g: &mut Generator, kind: ObjectKind) -> Value {
+        let new = serde_json::to_value(g.next::<New>()).unwrap_or_default();
+        let owner = new["country_code"].as_str().zip(new["party_id"].as_str());
+        let owner = owner.and_then(|(country, party)| PartyRef::new(country, party).ok());
+        let owner = owner.unwrap_or_else(crate::testkit::test_cpo);
+        let parties = if kind == ObjectKind::Token { Parties::emsp(owner) } else { Parties::cpo(owner) };
+        kind.bridge_with(&CANONICAL_VERSION, &VersionNumber::V2_1_1, new, Some(&parties))
+            .unwrap_or_else(|e| panic!("a drawn {kind} has a 2.1.1 form: {e}"))
+            .value
+    }
+
+    fn decoded<T: serde::de::DeserializeOwned>(value: Value) -> T {
+        serde_json::from_value(value).unwrap_or_else(|e| panic!("a crossed draw is a 2.1.1 object: {e}"))
+    }
+
+    macro_rules! legacy {
+        ($($new:ty, $kind:ident => $old:ty),* $(,)?) => {$(
+            impl Generate for $old {
+                fn generate(g: &mut Generator) -> Self {
+                    decoded(crossed::<$new>(g, ObjectKind::$kind))
+                }
+            }
+        )*};
+    }
+
+    legacy! {
+        Location, Location => old::locations::Location,
+        Token, Token => old::tokens::Token,
+        Tariff, Tariff => old::tariffs::Tariff,
+    }
+
+    impl Generate for old::sessions::Session {
+        fn generate(g: &mut Generator) -> Self {
+            let mut session = crossed::<Session>(g, ObjectKind::Session);
+            session["location"] =
+                serde_json::to_value(g.next::<old::locations::Location>()).unwrap_or_default();
+            decoded(session)
+        }
+    }
+
+    impl Generate for old::cdrs::Cdr {
+        fn generate(g: &mut Generator) -> Self {
+            let mut cdr = crossed::<Cdr>(g, ObjectKind::Cdr);
+            cdr["location"] = serde_json::to_value(g.next::<old::locations::Location>()).unwrap_or_default();
+            decoded(cdr)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,6 +476,47 @@ mod tests {
     #[test]
     fn every_cdr_is_valid_in_both_versions() {
         holds::<Cdr, crate::v2_2_1::cdrs::Cdr>();
+    }
+
+    #[cfg(feature = "v2_1_1")]
+    #[test]
+    fn every_2_1_1_draw_is_valid_and_crosses_back_to_the_canonical_model() {
+        use crate::convert::legacy::Parties;
+        use crate::convert::wire::ObjectKind;
+        use crate::{CANONICAL_VERSION, VersionNumber, v2_1_1 as old};
+
+        fn holds<T>(kind: ObjectKind)
+        where
+            T: Generate
+                + Validate
+                + serde::Serialize
+                + serde::de::DeserializeOwned
+                + PartialEq
+                + core::fmt::Debug,
+        {
+            for seed in (0..SEEDS).chain([u64::MAX]) {
+                let drawn: T = Generator::new(seed).next();
+                if let Err(e) = drawn.validate() {
+                    panic!("seed {seed}: {e}\n{drawn:#?}");
+                }
+                let json = serde_json::to_value(&drawn).unwrap();
+                assert_eq!(serde_json::from_value::<T>(json.clone()).unwrap(), drawn, "seed {seed}");
+                // As an eMSP reads what its CPO partner sent, and a CPO its eMSP partner's tokens.
+                let (cpo, msp) = (crate::testkit::test_cpo(), crate::testkit::test_msp());
+                let parties = if kind == ObjectKind::Token {
+                    Parties::cpo(cpo).with_peer(msp)
+                } else {
+                    Parties::emsp(msp).with_peer(cpo)
+                };
+                kind.bridge_with(&VersionNumber::V2_1_1, &CANONICAL_VERSION, json, Some(&parties))
+                    .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            }
+        }
+        holds::<old::locations::Location>(ObjectKind::Location);
+        holds::<old::tokens::Token>(ObjectKind::Token);
+        holds::<old::tariffs::Tariff>(ObjectKind::Tariff);
+        holds::<old::sessions::Session>(ObjectKind::Session);
+        holds::<old::cdrs::Cdr>(ObjectKind::Cdr);
     }
 
     #[test]

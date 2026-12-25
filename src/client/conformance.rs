@@ -55,7 +55,7 @@
 use core::fmt;
 
 use crate::transport::{
-    CredentialsToken, OcpiError, OcpiRequest, Page, PageQuery, Quirks, RequestIds, StatusCode,
+    CredentialsToken, OcpiError, OcpiRequest, OcpiResponse, Page, PageQuery, Quirks, RequestIds, StatusCode,
 };
 use crate::types::{DateTime, Url, Validate};
 use crate::v2_3_0::versions::{Version, VersionDetails};
@@ -269,7 +269,8 @@ const PULLABLE: &[Pull] = &[
 pub struct Conformance {
     versions_url: Url,
     token: CredentialsToken,
-    quirks: Quirks,
+    version: Option<VersionNumber>,
+    quirks: Option<Quirks>,
     page_limit: u64,
     max_clock_skew: core::time::Duration,
     check_auth: bool,
@@ -285,17 +286,28 @@ impl Conformance {
         Self {
             versions_url,
             token,
-            quirks: Quirks::default(),
+            version: None,
+            quirks: None,
             page_limit: 10,
             max_clock_skew: core::time::Duration::from_secs(300),
             check_auth: true,
         }
     }
 
+    /// Checks this version instead of the newest one in common.
+    ///
+    /// A registration is in one version, and a peer that serves several refuses the token on the
+    /// others: name the version `token` was registered in.
+    #[must_use]
+    pub fn with_version(mut self, version: VersionNumber) -> Self {
+        self.version = Some(version);
+        self
+    }
+
     /// Applies the peer's known quirks, so the run reports real problems rather than known ones.
     #[must_use]
     pub fn with_quirks(mut self, quirks: Quirks) -> Self {
-        self.quirks = quirks;
+        self.quirks = Some(quirks);
         self
     }
 
@@ -323,6 +335,11 @@ impl Conformance {
         self
     }
 
+    /// The profile to call the peer with: the caller's, or the usual one for `version`.
+    fn quirks_for(&self, version: Option<&VersionNumber>) -> Quirks {
+        self.quirks.clone().unwrap_or_else(|| version.map(Quirks::for_version).unwrap_or_default())
+    }
+
     /// Runs every check and returns the report.
     ///
     /// Never returns an error: a peer that cannot be reached at all is itself a finding, and it
@@ -340,9 +357,9 @@ impl Conformance {
 
         Self::check_endpoints(transport, &mut report, &version, &details);
         if self.check_auth {
-            self.check_authentication(transport, &mut report, &details).await;
+            self.check_authentication(transport, &mut report, &version, &details).await;
         }
-        self.check_modules(transport, &mut report, &details).await;
+        self.check_modules(transport, &mut report, &version, &details).await;
 
         report
     }
@@ -353,14 +370,16 @@ impl Conformance {
         let request = OcpiRequest::new(http::Method::GET, self.versions_url.clone(), ModuleId::Versions)
             .with_ids(RequestIds::generate());
 
-        let (envelope, headers) =
-            match transport.send_with_headers::<Vec<Version>>(&request, &self.token, &self.quirks).await {
-                Ok(pair) => pair,
-                Err(e) => {
-                    report.fail("versions.get", "GET /versions answers", e.to_string(), SPEC);
-                    return None;
-                }
-            };
+        let (envelope, headers) = match transport
+            .send_with_headers::<Vec<Version>>(&request, &self.token, &self.quirks_for(self.version.as_ref()))
+            .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                report.fail("versions.get", "GET /versions answers", e.to_string(), SPEC);
+                return None;
+            }
+        };
 
         report.assert(
             "versions.status",
@@ -370,7 +389,12 @@ impl Conformance {
             "2.3.0 §status_codes_1xxx_success",
         );
 
-        Self::check_echoed_ids(report, &request.ids, &headers);
+        // OCPI 2.1.1 has neither header, so a peer that offers nothing newer owes no echo.
+        let only_2_1_1 = self.version == Some(VersionNumber::V2_1_1)
+            || envelope.data.as_ref().is_some_and(|all| all.iter().all(|v| !v.version.has_routing_headers()));
+        if !only_2_1_1 {
+            Self::check_echoed_ids(report, &request.ids, &headers);
+        }
         self.check_timestamp(report, envelope.timestamp);
 
         let Some(versions) = envelope.data else {
@@ -435,7 +459,7 @@ impl Conformance {
         Some(versions)
     }
 
-    /// `GET` the version-details URL of the newest common version.
+    /// `GET` the details of the version asked for, or of the newest common one.
     async fn check_details(
         &self,
         transport: &Transport,
@@ -444,28 +468,42 @@ impl Conformance {
     ) -> Option<(VersionNumber, VersionDetails)> {
         const SPEC: &str = "2.3.0 §version_information_endpoint_version_details";
 
-        let best = versions
-            .iter()
-            .filter(|v| v.version.is_supported())
-            .max_by(|a, b| a.version.cmp_by_release(&b.version))?;
-
-        let request = OcpiRequest::new(http::Method::GET, best.url.clone(), ModuleId::Versions)
-            .with_ids(RequestIds::generate());
-        let (envelope, headers) =
-            match transport.send_with_headers::<VersionDetails>(&request, &self.token, &self.quirks).await {
-                Ok(pair) => pair,
-                Err(e) => {
+        let common = versions.iter().filter(|v| v.version.is_supported());
+        let best = match &self.version {
+            None => common.max_by(|a, b| a.version.cmp_by_release(&b.version))?,
+            Some(wanted) => {
+                let Some(found) = common.into_iter().find(|v| v.version == *wanted) else {
                     report.fail(
-                        "details.get",
-                        "the version-details endpoint answers",
-                        format!("{}: {e}", best.url.as_str()),
+                        "versions.requested",
+                        "the version asked for is offered, and this build speaks it",
+                        wanted.to_string(),
                         SPEC,
                     );
                     return None;
-                }
-            };
+                };
+                found
+            }
+        };
 
-        Self::check_echoed_ids(report, &request.ids, &headers);
+        let request = OcpiRequest::new(http::Method::GET, best.url.clone(), ModuleId::Versions)
+            .with_ids(RequestIds::generate());
+        let (envelope, headers) = match self.details_envelope(transport, &request, &best.version).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                report.fail(
+                    "details.get",
+                    "the version-details endpoint answers",
+                    format!("{}: {e}", best.url.as_str()),
+                    SPEC,
+                );
+                return None;
+            }
+        };
+
+        // OCPI 2.1.1 has neither header.
+        if best.version != VersionNumber::V2_1_1 {
+            Self::check_echoed_ids(report, &request.ids, &headers);
+        }
 
         let Some(details) = envelope.data else {
             report.fail("details.data", "version details carry a data field", "no `data`", SPEC);
@@ -481,6 +519,22 @@ impl Conformance {
         );
 
         Some((best.version.clone(), details))
+    }
+
+    /// The details as `version` writes them, in the canonical shape.
+    async fn details_envelope(
+        &self,
+        transport: &Transport,
+        request: &OcpiRequest,
+        version: &VersionNumber,
+    ) -> Result<(OcpiResponse<VersionDetails>, http::HeaderMap), OcpiError> {
+        let quirks = self.quirks_for(Some(version));
+        #[cfg(feature = "v2_1_1")]
+        if *version == VersionNumber::V2_1_1 {
+            let (envelope, headers) = transport.send_with_headers(request, &self.token, &quirks).await?;
+            return Ok((envelope.map(super::registration::details_from_2_1_1), headers));
+        }
+        transport.send_with_headers(request, &self.token, &quirks).await
     }
 
     /// Everything that can be checked about the endpoint list without calling any of it.
@@ -569,9 +623,11 @@ impl Conformance {
         &self,
         transport: &Transport,
         report: &mut Report,
+        version: &VersionNumber,
         details: &VersionDetails,
     ) {
         const SPEC: &str = "2.3.0 §transport_and_format_authorization_header";
+        let quirks = self.quirks_for(Some(version));
 
         let Some((module, url)) = PULLABLE.iter().find_map(|p| {
             details.url(&p.module, InterfaceRole::Sender).map(|u| (p.module.clone(), p.url(u)))
@@ -599,7 +655,7 @@ impl Conformance {
         ] {
             let request = OcpiRequest::new(http::Method::GET, url.clone(), module.clone())
                 .with_ids(RequestIds::generate());
-            let outcome = transport.send::<serde_json::Value>(&request, &token, &self.quirks).await;
+            let outcome = transport.send::<serde_json::Value>(&request, &token, &quirks).await;
             match outcome {
                 Err(OcpiError::Unauthorized(_)) => {
                     report.pass(id, title, "401, as required", SPEC);
@@ -620,7 +676,13 @@ impl Conformance {
     }
 
     /// One page from every Sender interface the peer offers.
-    async fn check_modules(&self, transport: &Transport, report: &mut Report, details: &VersionDetails) {
+    async fn check_modules(
+        &self,
+        transport: &Transport,
+        report: &mut Report,
+        version: &VersionNumber,
+        details: &VersionDetails,
+    ) {
         for pull in PULLABLE {
             let Some(url) = details.url(&pull.module, InterfaceRole::Sender) else {
                 report.skip(
@@ -631,11 +693,18 @@ impl Conformance {
                 );
                 continue;
             };
-            self.check_one_module(transport, report, pull, &pull.url(url)).await;
+            self.check_one_module(transport, report, version, pull, &pull.url(url)).await;
         }
     }
 
-    async fn check_one_module(&self, transport: &Transport, report: &mut Report, pull: &Pull, url: &Url) {
+    async fn check_one_module(
+        &self,
+        transport: &Transport,
+        report: &mut Report,
+        version: &VersionNumber,
+        pull: &Pull,
+        url: &Url,
+    ) {
         const SPEC: &str = "2.3.0 §transport_and_format_pagination";
         let query = PageQuery::new().with_limit(self.page_limit);
         let request = OcpiRequest::new(http::Method::GET, query.apply_to(url), pull.module.clone())
@@ -643,8 +712,21 @@ impl Conformance {
 
         // Decoded as `Value` first: a page that fails to decode into the typed object is a
         // finding about the *objects*, not about pagination, and both are worth separating.
-        let page = match transport.send_page::<serde_json::Value>(&request, &self.token, &self.quirks).await {
+        let quirks = self.quirks_for(Some(version));
+        let page = match transport.send_page::<serde_json::Value>(&request, &self.token, &quirks).await {
             Ok(page) => page,
+            // A 2.1.1 endpoint does not say which interface it is, and only a Sender has a list.
+            Err(OcpiError::NotFound(_) | OcpiError::MethodNotAllowed(_))
+                if *version == VersionNumber::V2_1_1 =>
+            {
+                report.skip(
+                    "module.page",
+                    &format!("{pull} Sender returns a decodable page"),
+                    "no list here: a 2.1.1 endpoint names no role, and this looks like the Receiver",
+                    SPEC,
+                );
+                return;
+            }
             Err(e) => {
                 report.fail(
                     "module.page",
@@ -725,9 +807,9 @@ impl Conformance {
             );
         }
 
-        Self::check_objects(report, pull, &page.items);
-        self.check_offset(transport, report, pull, url, &page).await;
-        self.check_date_from(transport, report, pull, url, &page).await;
+        Self::check_objects(report, version, pull, &page.items);
+        self.check_offset(transport, report, &quirks, pull, url, &page).await;
+        self.check_date_from(transport, report, &quirks, pull, url, &page).await;
     }
 
     /// Whether the peer actually applies `offset`.
@@ -743,6 +825,7 @@ impl Conformance {
         &self,
         transport: &Transport,
         report: &mut Report,
+        quirks: &Quirks,
         pull: &Pull,
         url: &Url,
         first: &Page<serde_json::Value>,
@@ -756,7 +839,7 @@ impl Conformance {
         let query = PageQuery::new().with_offset(1).with_limit(1);
         let request = OcpiRequest::new(http::Method::GET, query.apply_to(url), pull.module.clone())
             .with_ids(RequestIds::generate());
-        match transport.send_page::<serde_json::Value>(&request, &self.token, &self.quirks).await {
+        match transport.send_page::<serde_json::Value>(&request, &self.token, quirks).await {
             Err(e) => report.fail("module.offset", &title, e.to_string(), SPEC),
             Ok(second) => match second.items.first() {
                 None => report.warn(
@@ -794,6 +877,7 @@ impl Conformance {
         &self,
         transport: &Transport,
         report: &mut Report,
+        quirks: &Quirks,
         pull: &Pull,
         url: &Url,
         first: &Page<serde_json::Value>,
@@ -816,7 +900,7 @@ impl Conformance {
         let query = PageQuery::since(after).with_limit(self.page_limit);
         let request = OcpiRequest::new(http::Method::GET, query.apply_to(url), pull.module.clone())
             .with_ids(RequestIds::generate());
-        match transport.send_page::<serde_json::Value>(&request, &self.token, &self.quirks).await {
+        match transport.send_page::<serde_json::Value>(&request, &self.token, quirks).await {
             Err(e) => report.fail("module.date_from", &title, e.to_string(), SPEC),
             Ok(filtered) => {
                 let stale = filtered.items.iter().filter_map(last_updated).filter(|t| *t < after).count();
@@ -840,8 +924,8 @@ impl Conformance {
         }
     }
 
-    /// Re-decodes the page as the typed object and validates each one.
-    fn check_objects(report: &mut Report, pull: &Pull, items: &[serde_json::Value]) {
+    /// Re-decodes the page as the typed object of `version` and validates each one.
+    fn check_objects(report: &mut Report, version: &VersionNumber, pull: &Pull, items: &[serde_json::Value]) {
         macro_rules! typed {
             ($ty:ty) => {{
                 let mut decoded = 0usize;
@@ -863,18 +947,42 @@ impl Conformance {
             }};
         }
 
-        let (decoded, problems) = match (&pull.module, pull.collection) {
-            (ModuleId::Locations, None) => typed!(crate::v2_3_0::locations::Location),
-            (ModuleId::Sessions, None) => typed!(crate::v2_3_0::sessions::Session),
-            (ModuleId::Cdrs, None) => typed!(crate::v2_3_0::cdrs::Cdr),
-            (ModuleId::Tariffs, None) => typed!(crate::v2_3_0::tariffs::Tariff),
-            (ModuleId::Tokens, None) => typed!(crate::v2_3_0::tokens::Token),
-            (ModuleId::HubClientInfo, None) => typed!(crate::v2_3_0::hub_client_info::ClientInfo),
-            (ModuleId::InvoiceReconciliation, None) => {
+        let (decoded, problems) = match (version, &pull.module, pull.collection) {
+            #[cfg(feature = "v2_1_1")]
+            (VersionNumber::V2_1_1, ModuleId::Locations, None) => typed!(crate::v2_1_1::locations::Location),
+            #[cfg(feature = "v2_1_1")]
+            (VersionNumber::V2_1_1, ModuleId::Sessions, None) => typed!(crate::v2_1_1::sessions::Session),
+            #[cfg(feature = "v2_1_1")]
+            (VersionNumber::V2_1_1, ModuleId::Cdrs, None) => typed!(crate::v2_1_1::cdrs::Cdr),
+            #[cfg(feature = "v2_1_1")]
+            (VersionNumber::V2_1_1, ModuleId::Tariffs, None) => typed!(crate::v2_1_1::tariffs::Tariff),
+            #[cfg(feature = "v2_1_1")]
+            (VersionNumber::V2_1_1, ModuleId::Tokens, None) => typed!(crate::v2_1_1::tokens::Token),
+            #[cfg(feature = "v2_2_1")]
+            (VersionNumber::V2_2_1, ModuleId::Locations, None) => typed!(crate::v2_2_1::locations::Location),
+            #[cfg(feature = "v2_2_1")]
+            (VersionNumber::V2_2_1, ModuleId::Sessions, None) => typed!(crate::v2_2_1::sessions::Session),
+            #[cfg(feature = "v2_2_1")]
+            (VersionNumber::V2_2_1, ModuleId::Cdrs, None) => typed!(crate::v2_2_1::cdrs::Cdr),
+            #[cfg(feature = "v2_2_1")]
+            (VersionNumber::V2_2_1, ModuleId::Tariffs, None) => typed!(crate::v2_2_1::tariffs::Tariff),
+            #[cfg(feature = "v2_2_1")]
+            (VersionNumber::V2_2_1, ModuleId::Tokens, None) => typed!(crate::v2_2_1::tokens::Token),
+            #[cfg(feature = "v2_2_1")]
+            (VersionNumber::V2_2_1, ModuleId::HubClientInfo, None) => {
+                typed!(crate::v2_2_1::hub_client_info::ClientInfo)
+            }
+            (_, ModuleId::Locations, None) => typed!(crate::v2_3_0::locations::Location),
+            (_, ModuleId::Sessions, None) => typed!(crate::v2_3_0::sessions::Session),
+            (_, ModuleId::Cdrs, None) => typed!(crate::v2_3_0::cdrs::Cdr),
+            (_, ModuleId::Tariffs, None) => typed!(crate::v2_3_0::tariffs::Tariff),
+            (_, ModuleId::Tokens, None) => typed!(crate::v2_3_0::tokens::Token),
+            (_, ModuleId::HubClientInfo, None) => typed!(crate::v2_3_0::hub_client_info::ClientInfo),
+            (_, ModuleId::InvoiceReconciliation, None) => {
                 typed!(crate::v2_3_0::invoice_reconciliation::InvoiceReconciliationRecord)
             }
-            (ModuleId::Payments, Some(TERMINALS)) => typed!(crate::v2_3_0::payments::Terminal),
-            (ModuleId::Payments, Some(_)) => typed!(crate::v2_3_0::payments::FinancialAdviceConfirmation),
+            (_, ModuleId::Payments, Some(TERMINALS)) => typed!(crate::v2_3_0::payments::Terminal),
+            (_, ModuleId::Payments, Some(_)) => typed!(crate::v2_3_0::payments::FinancialAdviceConfirmation),
             _ => return,
         };
 

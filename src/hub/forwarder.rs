@@ -3,7 +3,7 @@
 use http::Method;
 
 use crate::client::Transport;
-use crate::convert::wire::{ObjectKind, Payload, bridgeable};
+use crate::convert::wire::{ObjectKind, Payload, bridgeable_without_parties as bridgeable};
 use crate::convert::{Converted, Lossy};
 use crate::transport::{
     OcpiError, OcpiRequest, OcpiResponse, RequestIds, RoutingHeaders, RoutingScenario, StatusCode,
@@ -331,6 +331,7 @@ impl<'a> Forwarder<'a> {
 
         let mut outgoing =
             OcpiRequest::new(request.method.clone(), request.url_at(&base), request.module.clone())
+                .within(&base)
                 .routed(routing)
                 .with_ids(request.ids.forwarded());
         outgoing.body = outgoing_body.value;
@@ -363,6 +364,7 @@ impl<'a> Forwarder<'a> {
         }
         let Some(kind) =
             ObjectKind::for_endpoint(&request.module, request.interface, &request.path, Payload::Request)
+                .filter(|kind| kind.differs(&request.version, their_version))
         else {
             return Ok(Converted::lossless(Some(body.clone())));
         };
@@ -402,6 +404,7 @@ impl<'a> Forwarder<'a> {
             None
         } else {
             ObjectKind::for_endpoint(&request.module, request.interface, &request.path, Payload::Response)
+                .filter(|kind| kind.differs(their_version, &request.version))
         };
         match kind {
             None => response.data = Some(data),

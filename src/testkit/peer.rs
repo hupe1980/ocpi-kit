@@ -16,7 +16,7 @@
 //! let peer = MockPeer::cpo(base.clone());
 //! peer.locations.put(sample::location("LOC1")?);
 //!
-//! let app = peer.mount(OcpiRouter::new(VersionNumber::V2_3_0, base, peer.token_store())).build();
+//! let app = peer.router(&[VersionNumber::V2_3_0, VersionNumber::V2_2_1]).build();
 //! axum::serve(tokio::net::TcpListener::bind("127.0.0.1:8080").await?, app).await?;
 //! # Ok(())
 //! # }
@@ -162,15 +162,47 @@ impl MockPeer {
     /// other.
     #[must_use]
     pub fn token_store(&self) -> Arc<InMemoryTokenStore> {
+        self.token_store_for(&[crate::CANONICAL_VERSION])
+    }
+
+    /// A token store for a peer serving several versions.
+    ///
+    /// A platform is registered in one version and may only call that version's endpoints, so
+    /// each version has its own partner: [`test_token("c")`](super::test_token) is registered in
+    /// the first of `versions`, and `test_token("2.2.1")` and the like in each of the others.
+    #[must_use]
+    pub fn token_store_for(&self, versions: &[crate::VersionNumber]) -> Arc<InMemoryTokenStore> {
         let partner = if self.role == Role::Cpo {
             PartyRole::new(super::test_msp(), Role::Emsp)
         } else {
             PartyRole::new(super::test_cpo(), Role::Cpo)
         };
         let store = Arc::new(InMemoryTokenStore::new());
-        store.insert(super::test_token("c"), super::registered_peer("partner", vec![partner.clone()]));
+        for (i, version) in versions.iter().enumerate() {
+            let token = if i == 0 { super::test_token("c") } else { super::test_token(version.as_str()) };
+            let partner = super::registered_peer("partner", vec![partner.clone()]);
+            store.insert(token, partner.with_version(version.clone()));
+        }
         store.insert(super::test_token("a"), super::bootstrap_peer("bootstrap", vec![partner]));
         store
+    }
+
+    /// A router serving this peer in `versions`, published under its base URL, with
+    /// [`token_store_for`](Self::token_store_for) as its partners.
+    ///
+    /// OCPI 2.1.1 may be among them: the peer then speaks to 2.1.1 partners in the role it was
+    /// created with.
+    #[must_use]
+    pub fn router(&self, versions: &[crate::VersionNumber]) -> OcpiRouter {
+        let legacy = crate::VersionNumber::V2_1_1;
+        let router = OcpiRouter::new(self.base.clone(), self.token_store_for(versions))
+            .versions(versions.iter().filter(|v| **v != legacy).cloned());
+        let router = if versions.contains(&legacy) {
+            router.serve_2_1_1_as(PartyRole::new(self.party.clone(), self.role))
+        } else {
+            router
+        };
+        self.mount(router)
     }
 
     /// Mounts every module this peer serves onto `router`.

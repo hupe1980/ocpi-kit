@@ -118,9 +118,11 @@ let response = relayed.outcome?;
 Same version, no body, or an object whose wire format did not change: the bytes pass through
 untouched. Only the remaining case decodes and re-encodes.
 
-A crossing with no conversions (anything involving 2.1.1, or an unknown version) is **refused** with
-`2001` by default, because a 2.1.1 CDR handed to a 2.3.0 party is misread rather than rejected. For
-a deliberate pipe:
+A crossing the hub cannot make (anything involving 2.1.1, or an unknown version) is **refused** with
+`2001` by default. 2.1.1 objects name no owner and 2.1.1 has no routing headers, so a hub cannot
+tell whose a relayed object is; a 2.1.1 partner is served directly by the
+[server](@/docs/layers/server.md) and called by the [client](@/docs/layers/client.md). For a
+deliberate pipe:
 
 ```rust
 let forwarder = Forwarder::new(transport, &table, hub)

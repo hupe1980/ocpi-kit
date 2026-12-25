@@ -47,8 +47,8 @@ for v in location.validate().unwrap_err().iter() {
 The rule throughout is: **parse permissively, validate explicitly, construct strictly.**
 
 **One model, whatever the peer speaks.** Your handlers, your client calls and your hub are written
-against OCPI 2.3.0. The wire speaks whatever the other party runs — usually 2.2.1. `ocpi-kit`
-translates at the edge and tells you what the crossing cost:
+against OCPI 2.3.0. The wire speaks whatever the other party runs — usually 2.2.1, sometimes still
+2.1.1. `ocpi-kit` translates at the edge and tells you what the crossing lost or had to assume:
 
 ```rust
 // The peer is on 2.2.1. What comes back is a v2_3_0::tariffs::Tariff.
@@ -74,15 +74,15 @@ That is what lets two parties compare reasoning instead of comparing totals and 
 | `types` | *(always)* | `CiString`, `DateTime`, `Number`, `Url`, `Extensions`, RFC 6901 validation, eMAID and EVSE ID parsing |
 | `v2_3_0` | `v2_3_0` | the OCPI 2.3.0 edition 2 wire model — 60 objects, Payments and Invoice Reconciliation included |
 | `v2_2_1` | `v2_2_1` | the OCPI 2.2.1 wire model — 53 objects, as a delta from 2.3.0 |
-| `v2_1_1` | `v2_1_1` | the OCPI 2.1.1 wire model — 33 objects (legacy peers) |
+| `v2_1_1` | `v2_1_1` | the OCPI 2.1.1 wire model — 33 objects; with it the client and server speak to 2.1.1 partners |
 | `bookings` | `bookings` | the OCPI 2.3.0 bookings release branch, and the field it adds to the CDR |
 | `convert` | `convert` | `Upgrade`/`Downgrade` between versions, with loss accounting — and the JSON-level bridge the client, server and hub use |
 | `transport` | `transport` | envelope, status codes, headers, credentials tokens, pagination, routing, PATCH |
 | `client` | `client` | async client over `reqwest`, registration handshake, paginated crawls, a typed client per module — canonical objects whatever the peer runs |
-| `server` | `server` | `axum` router driven by one trait per module and interface; publish 2.2.1 and 2.3.0 from one set of handlers |
+| `server` | `server` | one `axum` router for every version you serve, driven by one trait per module and interface |
 | `hub` | `hub` | authenticated ingress with `OCPI-from` checks, routing table, broadcast push, open routing, GET All, version bridging |
 | `tariffs` | `tariffs` | auditable pricing engine over CDRs and Sessions, a Tariff linter, and a CDR invoice check |
-| `testkit` | `testkit` | validated samples in 2.3.0 and 2.2.1, a seeded `Generator` of valid objects, in-memory stores with spec-accurate pagination, and `MockPeer` — a complete, conformant OCPI party to point a partner at |
+| `testkit` | `testkit` | validated samples in every version, a seeded `Generator` of valid objects and of valid ones broken in one field, in-memory stores with spec-accurate pagination, and `MockPeer` — a complete, conformant OCPI party to point a partner at |
 | conformance runner | `client` | drive a live peer through the spec's rules, read-only |
 | `schema` | `schema` | `JsonSchema` for every wire type |
 | `ocpi` CLI | `cli` | `validate`, `versions`, `pull`, `price`, `reconcile`, `lint`, `convert`, `conformance`, `serve-mock`, `schema` |
@@ -128,7 +128,8 @@ The client **refuses to connect where it should not.** Every URL a peer hands it
 against a `UrlPolicy` (HTTPS only, no private networks), on every redirect hop and on the address
 actually connected to, so DNS rebinding and a `302` to cloud metadata both fail
 ([security](https://hupe1980.github.io/ocpi-kit/docs/reference/security/)). It **validates what it
-sends**, **only retries `GET`**, as the spec requires, and never logs a token.
+sends**, **only retries `GET`**, as the spec requires, and never logs a token — or a card uid: a
+URL is shown up to its module endpoint in spans and errors.
 
 ## Server
 
@@ -136,11 +137,9 @@ sends**, **only retries `GET`**, as the spec requires, and never logs a token.
 use ocpi_kit::server::{InMemoryTokenStore, OcpiRouter};
 use ocpi_kit::{types::Url, VersionNumber};
 
-let app = OcpiRouter::new(
-        VersionNumber::V2_3_0,
-        Url::new("https://cpo.example.com/ocpi/cpo/2.3.0")?,
-        Arc::new(InMemoryTokenStore::new()),
-    )
+// Answers /ocpi/versions, and each version under /ocpi/{version}.
+let app = OcpiRouter::new(Url::new("https://cpo.example.com/ocpi")?, Arc::new(InMemoryTokenStore::new()))
+    .versions([VersionNumber::V2_3_0, VersionNumber::V2_2_1])
     .credentials(my_credentials_handler)
     .locations_sender(my_locations)
     .build();
@@ -165,9 +164,10 @@ router handles the rest:
 * **`/versions` and version details generated from exactly what was mounted**, so discovery cannot
   disagree with reality.
 * **The PATCH rule.** A patch without `last_updated` never reaches a handler.
-* **The version it publishes.** Handlers are written against `v2_3_0`; a router published as 2.2.1
-  upgrades each request and downgrades each response at the edge, so serving both versions is
-  mounting the same handlers twice. A version this build cannot write is refused at start-up.
+* **Every version you serve.** Handlers are written against `v2_3_0`; the router upgrades each
+  request and downgrades each response at the edge, for 2.2.1 and (with `serve_2_1_1_as`) 2.1.1.
+  A partner may only call the version it registered, and `context.lossy` tells your handler what
+  the translation lost or assumed.
 * **The callback URLs OCPI leaves to you.** Charging Profiles' `ChargingProfileResult` and
   `ClearProfileResult` are the same JSON shape, so only the `response_url` can tell them apart. The
   router mounts one path per result kind and `server::CallbackUrls` builds the matching URLs; the
@@ -188,7 +188,7 @@ let relayed = forwarder.relay(&request, &to, request.routing.clone()).await;   /
 headers and method, and **refuses the combinations that are none of them**: a `GET` addressed to
 the hub is never broadcast. Forwarded requests get a new `X-Request-ID` and keep the
 `X-Correlation-ID`; `last_updated` is never touched. Fan-out is concurrent and bounded. A crossing
-with no conversions (anything involving 2.1.1) is refused unless you opt into
+a hub cannot translate (anything involving 2.1.1) is refused unless you opt into
 `Unbridgeable::RelayVerbatim`.
 
 ## Tariffs

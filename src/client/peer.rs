@@ -2,6 +2,9 @@
 
 use std::collections::BTreeMap;
 
+use crate::convert::legacy::Parties;
+use crate::convert::wire::{BridgeError, ObjectKind};
+use crate::convert::{Converted, Lossy};
 use crate::transport::{CredentialsToken, Quirks, ReceiverEndpoint, RoutingScenario, SenderEndpoint};
 use crate::types::{PartyRef, Url};
 use crate::v2_3_0::credentials::{PartyRole, distinct_parties};
@@ -47,6 +50,7 @@ pub struct Peer {
     endpoints: BTreeMap<(ModuleId, InterfaceRole), Url>,
     roles: Vec<PartyRole>,
     hub: Option<PartyRef>,
+    acting_as: Option<PartyRole>,
     quirks: Quirks,
 }
 
@@ -63,6 +67,7 @@ impl Peer {
                 endpoints: BTreeMap::new(),
                 roles: Vec::new(),
                 hub: None,
+                acting_as: None,
                 quirks: Quirks::default(),
             },
         }
@@ -110,6 +115,79 @@ impl Peer {
         self.hub.as_ref()
     }
 
+    /// The party and role this process holds on the connection, when it was recorded.
+    ///
+    /// Only an OCPI 2.1.1 connection needs it: its objects do not say who owns them, so the
+    /// translation is told who the CPO and the eMSP are. The handshake records it; a peer
+    /// restored from storage is given it with [`PeerBuilder::acting_as`].
+    #[must_use]
+    pub const fn acting_as(&self) -> Option<&PartyRole> {
+        self.acting_as.as_ref()
+    }
+
+    /// Who is who on this connection, for a crossing that touches OCPI 2.1.1.
+    fn legacy_parties(&self) -> Option<Parties> {
+        let parties = Parties::acting_as(self.acting_as.as_ref()?)?;
+        Some(match self.default_party() {
+            Some(peer) => parties.with_peer(peer.clone()),
+            None => parties,
+        })
+    }
+
+    /// Translates what this peer sent, in the version agreed with it, into the canonical model.
+    ///
+    /// The typed module clients do this for you. It is public for a caller that uses
+    /// [`ModuleClient`](super::ModuleClient)'s untranslated methods and wants the loss account.
+    ///
+    /// # Errors
+    ///
+    /// As [`ObjectKind::bridge_with`].
+    pub fn inbound(
+        &self,
+        kind: ObjectKind,
+        value: serde_json::Value,
+    ) -> Result<Converted<serde_json::Value>, BridgeError> {
+        let converted = kind.bridge_with(
+            &self.version,
+            &crate::CANONICAL_VERSION,
+            value,
+            self.legacy_parties().as_ref(),
+        )?;
+        self.report(kind, &converted.lossy);
+        Ok(converted)
+    }
+
+    /// Translates a canonical document into the version agreed with this peer.
+    ///
+    /// # Errors
+    ///
+    /// As [`ObjectKind::bridge_with`].
+    pub fn outbound(
+        &self,
+        kind: ObjectKind,
+        value: serde_json::Value,
+    ) -> Result<Converted<serde_json::Value>, BridgeError> {
+        let converted = kind.bridge_with(
+            &crate::CANONICAL_VERSION,
+            &self.version,
+            value,
+            self.legacy_parties().as_ref(),
+        )?;
+        self.report(kind, &converted.lossy);
+        Ok(converted)
+    }
+
+    /// Logs a crossing's account: a warning for 2.2.1, where a loss is an exception, and a debug
+    /// line for 2.1.1, where every object loses or assumes something.
+    fn report(&self, kind: ObjectKind, lossy: &Lossy) {
+        let Some(note) = lossy.to_status_message() else { return };
+        if self.version == VersionNumber::V2_1_1 {
+            tracing::debug!(ocpi.peer_version = %self.version, ocpi.object = %kind, "{note}");
+        } else {
+            tracing::warn!(ocpi.peer_version = %self.version, ocpi.object = %kind, "{note}");
+        }
+    }
+
     /// The interoperability profile for this peer.
     #[must_use]
     pub const fn quirks(&self) -> &Quirks {
@@ -134,12 +212,17 @@ impl Peer {
 
     /// The peer's URL for a module and role.
     ///
-    /// Module identifiers are matched case-insensitively when
+    /// An OCPI 2.1.1 peer lists one endpoint per module and no role, so there the role is not
+    /// compared. Module identifiers are matched case-insensitively when
     /// [`Quirks::case_insensitive_module_ids`] is on, which matters for the `Booking` module.
     #[must_use]
     pub fn endpoint_url(&self, module: &ModuleId, role: InterfaceRole) -> Option<&Url> {
         if let Some(url) = self.endpoints.get(&(module.clone(), role)) {
             return Some(url);
+        }
+        // OCPI 2.1.1 lists one endpoint per module and no role.
+        if self.version == VersionNumber::V2_1_1 {
+            return self.endpoints.iter().find(|((m, _), _)| m.matches(module)).map(|(_, url)| url);
         }
         if self.quirks.case_insensitive_module_ids {
             return self
@@ -155,6 +238,26 @@ impl Peer {
     #[must_use]
     pub fn sender(&self, module: &ModuleId) -> Option<SenderEndpoint> {
         self.endpoint_url(module, InterfaceRole::Sender).cloned().map(SenderEndpoint::new)
+    }
+
+    /// Marks the advertised endpoint a request's URL lies under, so that telemetry shows no more.
+    pub(crate) fn placed(&self, request: crate::transport::OcpiRequest) -> crate::transport::OcpiRequest {
+        let url = request.url.as_str();
+        let endpoint = self
+            .endpoints
+            .iter()
+            .filter(|((module, _), endpoint)| {
+                module.matches(&request.module)
+                    && url
+                        .strip_prefix(endpoint.as_str().trim_end_matches('/'))
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?']))
+            })
+            .map(|(_, endpoint)| endpoint)
+            .max_by_key(|endpoint| endpoint.as_str().len());
+        match endpoint {
+            Some(endpoint) => request.within(&endpoint.clone()),
+            None => request,
+        }
     }
 
     /// The Receiver-interface endpoint of a module.
@@ -242,6 +345,15 @@ impl PeerBuilder {
         if !self.peer.roles.contains(&role) {
             self.peer.roles.push(role);
         }
+        self
+    }
+
+    /// Records the party and role this process holds on the connection.
+    ///
+    /// Required to call an OCPI 2.1.1 peer through the typed clients; see [`Peer::acting_as`].
+    #[must_use]
+    pub fn acting_as(mut self, party: PartyRef, role: Role) -> Self {
+        self.peer.acting_as = Some(PartyRole::new(party, role));
         self
     }
 

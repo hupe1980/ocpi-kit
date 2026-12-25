@@ -1,7 +1,7 @@
 +++
 title = "Versions and conversion"
 weight = 50
-description = "OCPI 2.3.0, 2.2.1 and 2.1.1 in ocpi-kit: one canonical Rust model, Upgrade/Downgrade with loss accounting, and version bridging."
+description = "How ocpi-kit serves and calls OCPI 2.3.0, 2.2.1 and 2.1.1 partners from one canonical Rust model, and reports what each translation lost or assumed."
 +++
 
 How `ocpi-kit` models OCPI 2.3.0, 2.2.1 and 2.1.1, translates between them, and reports what each
@@ -26,7 +26,7 @@ else, so the whole difference between two OCPI versions is one module to read.
 `v2_3_0::locations::Location`; your pulls hand you `v2_3_0::tariffs::Tariff`.
 
 That is only defensible if those layers can reach a peer that is *not* on 2.3.0 — and most are not.
-So they translate at the edge:
+So they translate at the edge, for a 2.2.1 partner and a 2.1.1 one alike:
 
 ```rust
 // The peer registered as OCPI 2.2.1. Nothing below says so.
@@ -102,32 +102,64 @@ only where there is one.
 
 ### Merge patches
 
-A merge patch is not an object, so it cannot be decoded, converted and re-encoded. It does not have
-to be: a patch writing only fields the two versions agree about means the same thing in both, which
-is what nearly every real patch does — an EVSE status update above all.
+A merge patch is not an object, so it cannot be decoded, converted and re-encoded. It crosses field
+by field instead, with `ObjectKind::patch(&from, &to, patch)`:
 
-`ObjectKind::divergent_fields()` is the list they disagree about. A patch touching none of them
-crosses unchanged; one touching `help_phone` or `total_cost` is refused, with the specification's own
-recovery in the message — *"call the GET method to check the state of the object … If the object
-doesn't exist, the client should do a PUT."* The list is checked against the whole 2.2.1 fixture
-corpus.
+* a field both versions write the same way crosses unchanged — an EVSE status update above all;
+* a field that translates on its own is translated: a Session's `total_cost`, and the fields 2.1.1
+  names differently (`auth_id`, `start_datetime`, a connector's `voltage`);
+* any other field the versions disagree about refuses the whole patch, and the message names the
+  field. The sender's way out is the specification's: `PUT` the whole object.
+
+## OCPI 2.1.1
+
+2.1.1 leaves out things the later versions rely on, so its crossing needs to know the connection:
+**who is the CPO and who is the eMSP**. With that, each gap has one answer.
+
+| 2.1.1 has | Crossing to the canonical model |
+|---|---|
+| no `country_code`/`party_id` on objects | the owner is the connection's CPO (Locations, Sessions, CDRs, Tariffs) or eMSP (Tokens) |
+| flat `Credentials`, one party, no roles | one role: the one this party does not hold |
+| endpoints without a role | one endpoint per module, for the interface the partner's role implies |
+| `auth_id` | `contract_id`; in a Session or CDR, a `cdr_token` whose uid is the `auth_id` |
+| a CDR with `stop_date_time`, a whole `Location`, bare costs | `end_date_time`, a `cdr_location`, costs excluding VAT |
+| no `CommandResult` | the asynchronous answer is a second `CommandResponse` |
+| integer `reservation_id` | a string; one that is not an integer is refused on the way back |
+| a token that is not Base64, no routing headers | sent and accepted as 2.1.1 writes them |
+
+What the crossing has to **assume** is in the loss account, with a reason that starts with
+`assumed`: a time zone of `UTC` for a Location that names none, a command timeout of 30 seconds, a
+token uid taken from the `auth_id`. What has no honest form in the other version is **refused**,
+naming the field. A value 2.1.1 does not define — a newer connector standard — is kept and
+reported.
+
+```rust
+use ocpi_kit::convert::legacy::Parties;
+use ocpi_kit::convert::wire::ObjectKind;
+
+// We are the eMSP; the partner on 2.1.1 is the CPO that owns this Location.
+let parties = Parties::emsp(me).with_peer(their_party);
+let converted = ObjectKind::Location
+    .bridge_with(&VersionNumber::V2_1_1, &VersionNumber::V2_3_0, value, Some(&parties))?;
+```
+
+You rarely call that yourself. The [server](@/docs/layers/server.md) and the
+[client](@/docs/layers/client.md) do, and hand the account to your handler as `context.lossy`.
 
 ## What this build can and cannot cross
 
 `convert::wire::bridgeable(&from, &to)` is the single answer, and every layer asks it rather than
-guessing:
+guessing. Version negotiation only ever selects a version it says yes to.
 
 | Crossing | Supported |
 |---|---|
 | any version → itself | yes, as a no-op |
 | 2.2.1 ↔ 2.3.0 | yes, both directions |
-| anything involving 2.1.1 | **no** |
+| 2.1.1 ↔ 2.2.1 or 2.3.0 | yes, with the `v2_1_1` feature and the connection's parties |
 | anything involving 2.0/2.1/2.2/3.0 | **no** |
 
-2.1.1 is modelled and deliberately not bridged. It has no owner fields on objects, no routing headers
-and no `Price`, so carrying an object across that boundary is a decision about a deployment — *who
-owns this Location, and what does a bare `total_cost` exclude?* — not a translation a library can make
-on its own.
+A hub does not carry 2.1.1: it forwards between parties whose roles one connection does not fix,
+and 2.1.1 has no routing headers to forward by.
 
 ## Version numbers this build does not model
 

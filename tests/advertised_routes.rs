@@ -390,12 +390,14 @@ async fn serve(routers: &[(&str, VersionNumber, ServerConfig, Roles)]) -> Served
     let mut app = Router::new();
     let mut bases = Vec::new();
     for (path, version, config, roles) in routers {
-        let base = Url::new(format!("{host}{path}")).expect("valid URL");
-        let peer = MockPeer::cpo(base.clone()).seeded();
-        let router =
-            OcpiRouter::new(version.clone(), base.clone(), peer.token_store()).with_config(config.clone());
+        let root = Url::new(format!("{host}{path}")).expect("valid URL");
+        let peer = MockPeer::cpo(root.clone()).seeded();
+        let versions = std::slice::from_ref(version);
+        let router = OcpiRouter::new(root.clone(), peer.token_store_for(versions))
+            .versions(versions.iter().cloned())
+            .with_config(config.clone());
         app = app.nest(path, mount(router, &peer, &extra, *roles, version).build());
-        bases.push((base, version.clone()));
+        bases.push((root.join(version.as_str()), version.clone()));
     }
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -487,7 +489,7 @@ fn eleven_interfaces_each(count: usize, at_least: usize) {
 
 #[tokio::test]
 async fn every_endpoint_answers_under_the_default_prefix() {
-    let served = serve(&[("/ocpi/2.3.0", VersionNumber::V2_3_0, ServerConfig::default(), Roles::Both)]).await;
+    let served = serve(&[("/ocpi", VersionNumber::V2_3_0, ServerConfig::default(), Roles::Both)]).await;
     eleven_interfaces_each(sweep(&served).await, 22);
     assert!(
         served.extra.entries().contains(&"START_SESSION at LOC1".to_owned()),
@@ -499,7 +501,7 @@ async fn every_endpoint_answers_under_the_default_prefix() {
 #[tokio::test]
 async fn every_endpoint_answers_under_a_custom_prefix() {
     let config = ServerConfig::default().with_receiver_path_prefix("/emsp/");
-    let served = serve(&[("/ocpi/2.3.0", VersionNumber::V2_3_0, config, Roles::Both)]).await;
+    let served = serve(&[("/ocpi", VersionNumber::V2_3_0, config, Roles::Both)]).await;
     eleven_interfaces_each(sweep(&served).await, 22);
 }
 
@@ -507,8 +509,8 @@ async fn every_endpoint_answers_under_a_custom_prefix() {
 async fn every_endpoint_answers_with_one_router_per_role() {
     let split = ServerConfig::default().one_router_per_role();
     let served = serve(&[
-        ("/ocpi/cpo/2.3.0", VersionNumber::V2_3_0, split.clone(), Roles::Sender),
-        ("/ocpi/emsp/2.3.0", VersionNumber::V2_3_0, split, Roles::Receiver),
+        ("/ocpi/cpo", VersionNumber::V2_3_0, split.clone(), Roles::Sender),
+        ("/ocpi/emsp", VersionNumber::V2_3_0, split, Roles::Receiver),
     ])
     .await;
     eleven_interfaces_each(sweep(&served).await, 22);
@@ -516,7 +518,7 @@ async fn every_endpoint_answers_with_one_router_per_role() {
 
 #[tokio::test]
 async fn every_endpoint_answers_on_a_2_2_1_router() {
-    let served = serve(&[("/ocpi/2.2.1", VersionNumber::V2_2_1, ServerConfig::default(), Roles::Both)]).await;
+    let served = serve(&[("/ocpi", VersionNumber::V2_2_1, ServerConfig::default(), Roles::Both)]).await;
     eleven_interfaces_each(sweep(&served).await, 18);
     assert!(
         served.extra.entries().contains(&"START_SESSION at LOC1".to_owned()),
@@ -533,7 +535,7 @@ async fn every_endpoint_answers_on_a_2_2_1_router() {
 #[tokio::test]
 async fn every_endpoint_answers_on_a_2_2_1_receiver_router_without_a_prefix() {
     let served = serve(&[(
-        "/ocpi/cpo/2.2.1",
+        "/ocpi/cpo",
         VersionNumber::V2_2_1,
         ServerConfig::default().one_router_per_role(),
         Roles::Receiver,
@@ -552,8 +554,7 @@ async fn every_endpoint_answers_on_a_2_2_1_receiver_router_without_a_prefix() {
 /// translation decoding a `CommandResult` as the `StartSession` the path names.
 #[tokio::test]
 async fn a_command_result_reaches_a_2_2_1_emsp_at_the_url_it_published() {
-    let served =
-        serve(&[("/ocpi/emsp/2.2.1", VersionNumber::V2_2_1, ServerConfig::default(), Roles::Both)]).await;
+    let served = serve(&[("/ocpi/emsp", VersionNumber::V2_2_1, ServerConfig::default(), Roles::Both)]).await;
     let callbacks = CallbackUrls::new(served.bases[0].0.clone());
     let http = reqwest::Client::new();
     for command in ["START_SESSION", "RESERVE_NOW"] {

@@ -1,13 +1,13 @@
 +++
 title = "Server"
 weight = 30
-description = "The ocpi-kit OCPI server: an axum router with one trait per module and interface, discovery generated from what is mounted, 2.2.1 from 2.3.0."
+description = "The ocpi-kit OCPI server: one axum router for every OCPI version you serve, one trait per module and interface, discovery generated from what is mounted."
 +++
 
 An OCPI server: one trait per module and interface, mounted onto an `axum::Router`.
 
 ```rust
-let app = OcpiRouter::new(VersionNumber::V2_3_0, base_url, tokens)
+let app = OcpiRouter::new(root_url, tokens)   // e.g. https://cpo.example.com/ocpi
     .credentials(credentials_handler)
     .locations_sender(locations)
     .cdrs_receiver(cdrs)
@@ -16,7 +16,8 @@ let app = OcpiRouter::new(VersionNumber::V2_3_0, base_url, tokens)
 axum::serve(listener, app).await?;
 ```
 
-You implement the traits; the router does the protocol.
+You implement the traits; the router does the protocol. It answers `{root}/versions`,
+`{root}/2.3.0` (the version details) and every mounted interface below that.
 
 There is a trait — usually two, one per interface — for every module the crate models a protocol
 for: Credentials, Locations, Sessions, CDRs, Tariffs, Tokens, Commands, Charging Profiles,
@@ -43,41 +44,49 @@ endpoint are generated, not implemented.
 * **Version details.** `/versions` and the version-details endpoint are generated from exactly what
   was mounted, so discovery cannot disagree with reality.
 * **The PATCH rule.** A patch without `last_updated` never reaches a handler.
-* **The version it publishes.** See below.
+* **Every version you serve, and only the one a partner registered.** See below.
 * **The callback URLs the specification leaves open.** See further below.
 
-## Serving 2.2.1 from 2.3.0 handlers
+## Serving older versions from the same handlers
 
-A router is built for one OCPI version because that version is part of its base URL:
-`/ocpi/cpo/2.3.0` and `/ocpi/cpo/2.2.1` are different endpoints with independently discovered URLs.
-The handlers are the same objects — every trait in `server` speaks
-[`v2_3_0`](@/docs/concepts/versions.md), and a 2.2.1 router upgrades each request body and downgrades
-each response `data` at the edge:
+Every trait in `server` speaks [`v2_3_0`](@/docs/concepts/versions.md). Name the versions your
+partners are on and the router serves each under its own path, upgrading request bodies and
+downgrading response `data` at the edge:
 
 ```rust
-let cpo = MyCpo::new(store);            // implements LocationsSender, TariffsSender, …
+let cpo = PartyRole::new(PartyRef::new("NL", "TNM")?, Role::Cpo);
 
-let modern = OcpiRouter::new(VersionNumber::V2_3_0, base.join("2.3.0"), tokens.clone())
-    .locations_sender(cpo.clone())
-    .tariffs_sender(cpo.clone())
+let app = OcpiRouter::new(root_url, tokens)
+    .versions([VersionNumber::V2_3_0, VersionNumber::V2_2_1])
+    .serve_2_1_1_as(cpo)                  // needs the `v2_1_1` feature
+    .credentials(credentials_handler)
+    .locations_sender(locations)          // mounted once, served in all three
+    .tokens_receiver(tokens_handler)
     .build();
-
-let legacy = OcpiRouter::new(VersionNumber::V2_2_1, base.join("2.2.1"), tokens)
-    .locations_sender(cpo.clone())      // the same handler
-    .tariffs_sender(cpo)
-    .build();
-
-let app = Router::new().nest("/ocpi/cpo/2.3.0", modern).nest("/ocpi/cpo/2.2.1", legacy);
 ```
 
-Serving both versions is mounting the same handlers twice, not writing the modules twice. A `Tariff`
-served to a 2.2.1 partner must **not** carry `tax_included`, which 2.3.0 made required — a router
-that only *labelled* itself 2.2.1 would be sending a document that version does not define.
+```text
+{root}/versions          2.3.0, 2.2.1 and 2.1.1, each with its URL
+{root}/2.2.1             the 2.2.1 version details
+{root}/2.2.1/locations   2.2.1 objects from your 2.3.0 handler
+```
 
-The middleware is installed only when there is a translation to make, so a canonical router pays
-nothing. A PATCH writing a field the versions disagree about is refused with the specification's
-GET → PUT recovery rather than misapplied, and `build()` panics on a version this build cannot
-write — anything but 2.3.0 or 2.2.1.
+* **A partner calls the version it registered.** A functional request to another version's
+  endpoints is answered `2001`, naming both versions, before any handler runs. Versions, version
+  details and credentials stay reachable, so a partner changes version with a credentials `PUT`.
+  The registered version is `AuthenticatedPeer::version`, which your token store returns.
+* **2.1.1 needs to know who you are.** Its objects name no owner and its endpoints no role, so
+  `serve_2_1_1_as` takes the party and role (CPO or eMSP) this router speaks as. A 2.1.1 partner is
+  shown one endpoint per module, for the interface that role implies, and may send its token
+  without Base64.
+* **Your handler learns what the translation cost.** `context.lossy` lists what the request lost
+  on the way in and every value that had to be assumed; it is empty for a 2.3.0 partner. Every
+  account, request or response, is logged too: a warning for 2.2.1, `debug` for 2.1.1.
+* **A merge patch crosses field by field**, or is refused naming the field; see
+  [Merge patches](@/docs/concepts/versions.md#merge-patches).
+
+The canonical version pays for none of this: its requests are not buffered or rewritten. `build()`
+panics on a version this build cannot write, and on 2.1.1 without `serve_2_1_1_as`.
 
 ## Asynchronous results, and the URL that has to carry the distinction
 
@@ -98,7 +107,7 @@ So `charging_profiles_sender` mounts one path per result kind, and `CallbackUrls
 matching URLs:
 
 ```rust
-let callbacks = CallbackUrls::new(my_base_url);
+let callbacks = CallbackUrls::for_version(&root_url, &VersionNumber::V2_3_0);
 
 // Reaches ChargingProfilesSender::clear_profile_result with unique_id = "req-3".
 let response_url = callbacks.clear_profile_result("req-3");
@@ -174,8 +183,9 @@ Sender interface, which is where `CallbackUrls::command_result` points.
 To see what partners will see, ask the router before you build it:
 
 ```rust
-let router = peer.mount(OcpiRouter::new(VersionNumber::V2_3_0, base, tokens));
-for endpoint in &router.version_details().endpoints {
+let router = peer.mount(OcpiRouter::new(root, tokens));
+let details = router.version_details(&VersionNumber::V2_3_0).expect("served");
+for endpoint in &details.endpoints {
     println!("{} {} {}", endpoint.identifier, endpoint.role, endpoint.url);
 }
 let app = router.build();

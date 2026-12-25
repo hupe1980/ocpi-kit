@@ -218,6 +218,7 @@ impl TokensSender for SharedMsp {
 // ---------------------------------------------------------------------------------------------
 
 struct Running {
+    root: Url,
     base: Url,
     _handle: tokio::task::JoinHandle<()>,
 }
@@ -226,7 +227,8 @@ struct Running {
 async fn start(page_size: usize, locations: usize) -> (Running, Arc<Cpo>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("can bind");
     let port = listener.local_addr().expect("has an address").port();
-    let base = Url::new(format!("http://127.0.0.1:{port}")).expect("valid URL");
+    let root = Url::new(format!("http://127.0.0.1:{port}")).expect("valid URL");
+    let base = root.join("2.3.0");
 
     let cpo = Arc::new(Cpo::new(base.clone(), page_size));
     for i in 0..locations {
@@ -258,7 +260,7 @@ async fn start(page_size: usize, locations: usize) -> (Running, Arc<Cpo>) {
         },
     );
 
-    let app = OcpiRouter::new(VersionNumber::V2_3_0, base.clone(), tokens)
+    let app = OcpiRouter::new(root.clone(), tokens)
         .credentials(SharedCpo(Arc::clone(&cpo)))
         .locations_sender(SharedCpo(Arc::clone(&cpo)))
         .locations_receiver(SharedCpo(Arc::clone(&cpo)))
@@ -268,7 +270,7 @@ async fn start(page_size: usize, locations: usize) -> (Running, Arc<Cpo>) {
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    (Running { base, _handle: handle }, cpo)
+    (Running { root, base, _handle: handle }, cpo)
 }
 
 fn client() -> OcpiClient {
@@ -277,7 +279,7 @@ fn client() -> OcpiClient {
 
 fn peer_at(base: &Url, token: CredentialsToken) -> Peer {
     Peer::builder(VersionNumber::V2_3_0, token)
-        .versions_url(base.join("versions"))
+        .versions_url(Url::new(base.as_str().trim_end_matches("/2.3.0")).expect("valid URL").join("versions"))
         .endpoint(ModuleId::Credentials, InterfaceRole::Sender, base.join("credentials"))
         .endpoint(ModuleId::Locations, InterfaceRole::Sender, base.join("locations"))
         .endpoint(
@@ -577,7 +579,7 @@ async fn the_versions_endpoints_describe_exactly_what_was_mounted() {
     let module = client.peer(&peer, test_msp()).module(ModuleId::Versions);
 
     let versions: Vec<ocpi_kit::v2_3_0::versions::Version> =
-        module.get(server.base.join("versions")).await.expect("the versions endpoint");
+        module.get(server.root.join("versions")).await.expect("the versions endpoint");
     assert_eq!(versions.len(), 1);
     assert_eq!(versions[0].version, VersionNumber::V2_3_0);
 
@@ -599,7 +601,7 @@ async fn the_registration_handshake_discovers_and_checks_endpoints() {
     let (server, _cpo) = start(100, 0).await;
     let client = client();
 
-    let selected = ocpi_kit::client::Registration::new(server.base.join("versions"), test_token("a"))
+    let selected = ocpi_kit::client::Registration::new(server.root.join("versions"), test_token("a"))
         .discover(client.transport())
         .await
         .expect("discovery succeeds")
@@ -739,7 +741,7 @@ async fn the_conformance_runner_finds_nothing_wrong_with_our_own_server() {
 
     let (server, _cpo) = start(10, 25).await;
     let report =
-        Conformance::new(server.base.join("versions"), test_token("c")).run(client().transport()).await;
+        Conformance::new(server.root.join("versions"), test_token("c")).run(client().transport()).await;
 
     assert!(!report.has_failures(), "the router should satisfy every check the runner makes:\n{report}");
     assert!(report.count(Outcome::Pass) > 10, "the run should be substantial:\n{report}");
@@ -786,7 +788,7 @@ async fn the_conformance_runner_catches_an_unauthenticated_read() {
 
     let (server, _cpo) = start(10, 3).await;
     let report =
-        Conformance::new(server.base.join("versions"), test_token("c")).run(client().transport()).await;
+        Conformance::new(server.root.join("versions"), test_token("c")).run(client().transport()).await;
 
     // Both auth probes must have run and both must have been refused.
     let auth: Vec<&ocpi_kit::client::Check> =
@@ -871,11 +873,11 @@ async fn start_gated() -> Url {
         test_token("m"),
         ocpi_kit::testkit::registered_peer("abc", vec![PartyRole::new(test_msp(), Role::Emsp)]),
     );
-    let app = OcpiRouter::new(VersionNumber::V2_3_0, base.clone(), tokens).tokens_sender(GatedMsp).build();
+    let app = OcpiRouter::new(base.clone(), tokens).tokens_sender(GatedMsp).build();
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    base
+    base.join("2.3.0")
 }
 
 fn tokens_peer(base: &Url, token: CredentialsToken) -> Peer {

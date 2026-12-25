@@ -333,6 +333,7 @@ fn client_info(party: &PartyRef, status: ConnectionStatus) -> ClientInfo {
 // ---------------------------------------------------------------------------------------------
 
 struct Running {
+    root: Url,
     base: Url,
     details: VersionDetails,
     party: Party,
@@ -343,7 +344,8 @@ struct Running {
 async fn start() -> Running {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("can bind");
     let port = listener.local_addr().expect("has an address").port();
-    let base = Url::new(format!("http://127.0.0.1:{port}")).expect("valid URL");
+    let root = Url::new(format!("http://127.0.0.1:{port}")).expect("valid URL");
+    let base = root.join("2.3.0");
 
     let tokens = Arc::new(InMemoryTokenStore::new());
     tokens.insert(
@@ -357,7 +359,7 @@ async fn start() -> Running {
     );
 
     let party = Party::new();
-    let router = OcpiRouter::new(VersionNumber::V2_3_0, base.clone(), tokens)
+    let router = OcpiRouter::new(root.clone(), tokens)
         .charging_profiles_receiver(party.clone())
         .charging_profiles_sender(party.clone())
         .commands_sender(party.clone())
@@ -365,13 +367,13 @@ async fn start() -> Running {
         .payments_receiver(party.clone())
         .hub_client_info_sender(party.clone())
         .hub_client_info_receiver(party.clone());
-    let details = router.version_details();
+    let details = router.version_details(&VersionNumber::V2_3_0).expect("2.3.0 is served");
     let app = router.build();
 
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    Running { base, details, party, _handle: handle }
+    Running { root, base, details, party, _handle: handle }
 }
 
 fn client() -> OcpiClient {
@@ -381,7 +383,7 @@ fn client() -> OcpiClient {
 /// A peer whose endpoints are the ones the router advertises — what discovery would find.
 fn peer_at(server: &Running) -> Peer {
     Peer::builder(VersionNumber::V2_3_0, test_token("c"))
-        .versions_url(server.base.join("versions"))
+        .versions_url(server.root.join("versions"))
         .role(test_cpo(), Role::Cpo)
         .endpoints_from(&server.details)
         .build()
@@ -736,7 +738,7 @@ async fn a_missing_interface_is_reported_before_a_request_is_made() {
     let server = start().await;
     let client = client();
     let bare = Peer::builder(VersionNumber::V2_3_0, test_token("c"))
-        .versions_url(server.base.join("versions"))
+        .versions_url(server.root.join("versions"))
         .role(test_cpo(), Role::Cpo)
         .build();
     let error = client
@@ -764,8 +766,7 @@ fn mounting_both_interfaces_with_no_prefix_is_refused_in_either_order() {
 
     fn router() -> OcpiRouter {
         OcpiRouter::new(
-            VersionNumber::V2_3_0,
-            Url::new("https://e.com/ocpi/2.3.0").expect("valid URL"),
+            Url::new("https://e.com/ocpi").expect("valid URL"),
             Arc::new(InMemoryTokenStore::new()),
         )
         .with_config(ServerConfig::default().one_router_per_role())
@@ -783,8 +784,7 @@ fn mounting_both_interfaces_with_no_prefix_is_refused_in_either_order() {
     // With the default prefix, the Receiver interfaces sit one segment deeper and both fit.
     let both = std::panic::catch_unwind(|| {
         OcpiRouter::new(
-            VersionNumber::V2_3_0,
-            Url::new("https://e.com/ocpi/2.3.0").expect("valid URL"),
+            Url::new("https://e.com/ocpi").expect("valid URL"),
             Arc::new(InMemoryTokenStore::new()),
         )
         .charging_profiles_receiver(Party::new())

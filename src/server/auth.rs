@@ -53,6 +53,13 @@ impl AuthenticatedPeer {
         Self { peer_id: peer_id.into(), role: token, roles, version }
     }
 
+    /// The same platform, registered in `version`.
+    #[must_use]
+    pub fn with_version(mut self, version: VersionNumber) -> Self {
+        self.version = version;
+        self
+    }
+
     /// Whether this platform holds `party` in `role`.
     ///
     /// The question a handler asks before serving a module to one role only — the Tokens Sender

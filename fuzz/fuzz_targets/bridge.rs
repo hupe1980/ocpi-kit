@@ -33,9 +33,8 @@ fuzz_target!(|data: &[u8]| {
             let _ = converted.lossy.to_status_message();
             let _ = serde_json::to_string(&converted.value);
         }
-        // A merge patch crosses by inspection rather than conversion.
-        let fields: Vec<&str> =
-            value.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
-        let _ = kind.patch_crosses_unchanged(&fields);
+        // A merge patch crosses field by field, or is refused: never a panic.
+        let _ = kind.patch(&VersionNumber::V2_2_1, &VersionNumber::V2_3_0, value.clone());
+        let _ = kind.patch(&VersionNumber::V2_3_0, &VersionNumber::V2_2_1, value.clone());
     }
 });

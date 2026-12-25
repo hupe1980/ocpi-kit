@@ -6,8 +6,10 @@ use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post, put};
 
+use crate::convert::legacy::Parties;
 use crate::transport::{OcpiError, Page, PageMeta, Quirks};
 use crate::types::{PartyRef, Url};
+use crate::v2_3_0::credentials::PartyRole;
 use crate::{InterfaceRole, ModuleId, VersionNumber};
 
 use super::auth::{MountedModules, TokenStore};
@@ -133,6 +135,8 @@ pub struct OcpiState {
     base_url: Url,
     mounted: MountedModules,
     version: VersionNumber,
+    /// Who this party is towards OCPI 2.1.1 partners; set on the 2.1.1 state only.
+    legacy: Option<Parties>,
 }
 
 impl OcpiState {
@@ -151,6 +155,7 @@ impl OcpiState {
             base_url: Url::new("https://hub.example.com/ocpi/2.3.0").expect("a valid URL"),
             mounted,
             version: VersionNumber::V2_3_0,
+            legacy: None,
         }
     }
 
@@ -181,7 +186,44 @@ impl OcpiState {
     /// The version details this server advertises, generated from what was mounted.
     #[must_use]
     pub fn version_details(&self) -> crate::v2_3_0::versions::VersionDetails {
-        version_details(&self.version, &self.base_url, &self.mounted, &self.config)
+        version_details(&self.version, &self.base_url, &self.mounted, &self.config, self.legacy.as_ref())
+    }
+
+    /// Who this party is on an OCPI 2.1.1 connection, on the state that serves 2.1.1.
+    pub(crate) const fn legacy(&self) -> Option<&Parties> {
+        self.legacy.as_ref()
+    }
+
+    /// Whether this version's details list the interface, which is what decides whether a
+    /// request to it is answered.
+    pub(crate) fn advertises(&self, module: &ModuleId, role: InterfaceRole) -> bool {
+        self.mounted.contains(module, role) && advertised(&self.version, self.legacy.as_ref(), module, role)
+    }
+}
+
+/// Whether `version` lists an interface that is mounted: Payments and Invoice Reconciliation
+/// arrived in 2.3.0.
+///
+/// OCPI 2.1.1 has seven modules and one endpoint for each: the interface the role this party
+/// holds towards 2.1.1 partners serves. A CPO sends Locations, Sessions, CDRs and Tariffs and
+/// receives Tokens and Commands; an eMSP the other way round.
+fn advertised(
+    version: &VersionNumber,
+    legacy: Option<&Parties>,
+    module: &ModuleId,
+    role: InterfaceRole,
+) -> bool {
+    if *version != VersionNumber::V2_1_1 {
+        return module.exists_in(version);
+    }
+    let we_are_cpo = legacy.is_some_and(|parties| parties.us().role == crate::v2_3_0::types::Role::Cpo);
+    match module {
+        ModuleId::Credentials => true,
+        ModuleId::Locations | ModuleId::Sessions | ModuleId::Cdrs | ModuleId::Tariffs => {
+            (role == InterfaceRole::Sender) == we_are_cpo
+        }
+        ModuleId::Tokens | ModuleId::Commands => (role == InterfaceRole::Receiver) == we_are_cpo,
+        _ => false,
     }
 }
 
@@ -191,11 +233,13 @@ fn version_details(
     base_url: &Url,
     mounted: &MountedModules,
     config: &ServerConfig,
+    legacy: Option<&Parties>,
 ) -> crate::v2_3_0::versions::VersionDetails {
     let prefix = config.receiver_prefix();
     let endpoints = mounted
         .all()
         .iter()
+        .filter(|(module, role)| advertised(version, legacy, module, *role))
         .map(|(module, role)| {
             let path = endpoint_path(prefix, module, *role);
             crate::v2_3_0::versions::Endpoint::new(module.clone(), *role, base_url.join(&path))
@@ -225,7 +269,8 @@ impl ContentTypePolicy for Arc<OcpiState> {
     }
 }
 
-/// Builds the `axum::Router` that serves one OCPI version.
+/// Builds the `axum::Router` that serves this party's OCPI interfaces, in every version it
+/// speaks.
 ///
 /// ```no_run
 /// use std::sync::Arc;
@@ -236,11 +281,8 @@ impl ContentTypePolicy for Arc<OcpiState> {
 /// # fn build(locations: impl ocpi_kit::server::LocationsSender,
 /// #          credentials: impl ocpi_kit::server::CredentialsHandler)
 /// # -> Result<axum::Router, Box<dyn std::error::Error>> {
-/// let router = OcpiRouter::new(
-///         VersionNumber::V2_3_0,
-///         Url::new("https://cpo.example.com/ocpi/cpo/2.3.0")?,
-///         Arc::new(InMemoryTokenStore::new()),
-///     )
+/// let router = OcpiRouter::new(Url::new("https://cpo.example.com/ocpi")?, Arc::new(InMemoryTokenStore::new()))
+///     .versions([VersionNumber::V2_3_0, VersionNumber::V2_2_1])
 ///     .credentials(credentials)
 ///     .locations_sender(locations)
 ///     .build();
@@ -248,15 +290,25 @@ impl ContentTypePolicy for Arc<OcpiState> {
 /// # }
 /// ```
 ///
-/// The version details endpoint is generated from exactly what was mounted, so a peer's
-/// discovery can never disagree with what this server actually serves.
+/// Nest it where the root URL points. It answers:
+///
+/// ```text
+/// {root}/versions               every served version
+/// {root}/{version}              that version's details
+/// {root}/{version}/{module}/…   the mounted interfaces, in that version's wire format
+/// ```
+///
+/// Handlers are written once, against [`v2_3_0`](crate::v2_3_0); the router translates at the
+/// edge. The version details are generated from exactly what was mounted, so a peer's discovery
+/// can never disagree with what this server serves.
 pub struct OcpiRouter {
     router: Router<Arc<OcpiState>>,
     tokens: Arc<dyn TokenStore>,
     config: ServerConfig,
-    base_url: Url,
+    root: Url,
     mounted: MountedModules,
-    version: VersionNumber,
+    versions: Vec<VersionNumber>,
+    legacy: Option<Parties>,
 }
 
 impl OcpiRouter {
@@ -270,14 +322,20 @@ impl OcpiRouter {
         Endpoint(path)
     }
 
-    /// The version details this router will advertise once built: every interface mounted so
-    /// far, at the URL a partner must call.
+    /// The version details this router will advertise for `version` once built: every interface
+    /// mounted so far, at the URL a partner must call. `None` for a version it does not serve.
     ///
-    /// The same document is served at the base URL. Print it at start-up, or assert on it in a
-    /// test, to see what partners will see.
+    /// The same document is served at `{root}/{version}`. Print it at start-up, or assert on it
+    /// in a test, to see what partners will see.
     #[must_use]
-    pub fn version_details(&self) -> crate::v2_3_0::versions::VersionDetails {
-        version_details(&self.version, &self.base_url, &self.mounted, &self.config)
+    pub fn version_details(
+        &self,
+        version: &VersionNumber,
+    ) -> Option<crate::v2_3_0::versions::VersionDetails> {
+        self.versions.contains(version).then(|| {
+            let base = self.root.join(version.as_str());
+            version_details(version, &base, &self.mounted, &self.config, self.legacy.as_ref())
+        })
     }
 
     /// Refuses, with an explanation, a combination no router can serve.
@@ -307,17 +365,54 @@ impl OcpiRouter {
         );
     }
 
-    /// Starts a router for one OCPI version, published under `base_url`.
+    /// Starts a router published under `root`, serving the canonical version.
     #[must_use]
-    pub fn new(version: VersionNumber, base_url: Url, tokens: Arc<dyn TokenStore>) -> Self {
+    pub fn new(root: Url, tokens: Arc<dyn TokenStore>) -> Self {
         Self {
             router: Router::new(),
             tokens,
             config: ServerConfig::default(),
-            base_url,
+            root,
             mounted: MountedModules::new(),
-            version,
+            versions: vec![crate::CANONICAL_VERSION],
+            legacy: None,
         }
+    }
+
+    /// Sets the versions this router serves; `/versions` lists exactly these.
+    ///
+    /// Any version this build can translate. OCPI 2.1.1 needs one more statement, so it is
+    /// added with [`serve_2_1_1_as`](Self::serve_2_1_1_as).
+    #[must_use]
+    pub fn versions(mut self, versions: impl IntoIterator<Item = VersionNumber>) -> Self {
+        let legacy = self.versions.contains(&VersionNumber::V2_1_1);
+        self.versions.clear();
+        for version in versions.into_iter().chain(legacy.then_some(VersionNumber::V2_1_1)) {
+            if !self.versions.contains(&version) {
+                self.versions.push(version);
+            }
+        }
+        self
+    }
+
+    /// Also serves OCPI 2.1.1, as `us`: a party in the role of CPO or eMSP.
+    ///
+    /// OCPI 2.1.1 writes neither into its documents. Its credentials name one party and no
+    /// role, its objects no owner, and its version details one endpoint per module. Saying who
+    /// this party is settles all three: a 2.1.1 partner is given the other role, objects are
+    /// owned by whichever of the two owns that kind, and each module is listed at the interface
+    /// this role serves. A party that is both CPO and eMSP towards 2.1.1 partners runs one
+    /// router for each.
+    #[must_use]
+    pub fn serve_2_1_1_as(mut self, us: PartyRole) -> Self {
+        self.legacy =
+            Some(Parties::acting_as(&us).unwrap_or_else(|| {
+                panic!("OCPI 2.1.1 knows the roles CPO and EMSP; {:?} is neither", us.role)
+            }));
+        if !self.versions.contains(&VersionNumber::V2_1_1) {
+            self.versions.push(VersionNumber::V2_1_1);
+        }
+        self
     }
 
     /// Overrides the server configuration.
@@ -2025,38 +2120,37 @@ impl OcpiRouter {
 
     /// Finishes the router.
     ///
-    /// The `/versions` and version-details endpoints are added automatically and describe exactly
-    /// what was mounted.
+    /// `/versions` and each version's details are added automatically and describe exactly what
+    /// was mounted.
+    ///
     /// # Panics
     ///
-    /// Panics when the router publishes a version this build cannot translate the canonical model
-    /// into — today, anything other than 2.3.0 or 2.2.1. Handlers are written against
-    /// [`v2_3_0`](crate::v2_3_0), so a router that advertised OCPI 2.1.1 would answer a partner
-    /// with objects in a shape that version does not have; better a message at start-up than an
-    /// invoice built from it.
+    /// Panics on a configuration that could only fail later, in front of a partner:
+    ///
+    /// * a served version this build cannot translate the canonical model into;
+    /// * OCPI 2.1.1 among the versions without [`serve_2_1_1_as`](Self::serve_2_1_1_as);
+    /// * a translated version with both interfaces of a module mounted and no
+    ///   [`ServerConfig::receiver_path_prefix`], so the edge could not tell which object a body
+    ///   is.
     pub fn build(self) -> Router {
+        for version in &self.versions {
+            assert!(
+                crate::convert::wire::bridgeable(&crate::CANONICAL_VERSION, version),
+                "this build cannot serve OCPI {version}: the handler traits speak the canonical {} model \
+                 and there are no conversions between the two. Serve a version this build can translate \
+                 (enable its Cargo feature), or the canonical one.",
+                crate::CANONICAL_VERSION,
+            );
+        }
         assert!(
-            crate::convert::wire::bridgeable(&crate::CANONICAL_VERSION, &self.version),
-            "this build cannot serve OCPI {}: the handler traits speak the canonical {} model and \
-             there are no conversions between the two, so every response would be in a shape {} \
-             does not define. Mount a version this build can translate, or serve the canonical \
-             one.",
-            self.version,
-            crate::CANONICAL_VERSION,
-            self.version,
+            self.legacy.is_some() || !self.versions.contains(&VersionNumber::V2_1_1),
+            "OCPI 2.1.1 documents do not say who owns them or which role a party holds; say who this \
+             party is towards 2.1.1 partners with OcpiRouter::serve_2_1_1_as",
         );
-        let bridging = self.version != crate::CANONICAL_VERSION;
-        if bridging {
-            // The translating middleware sees a path, not a route, so the only thing that tells
-            // it which interface a request addressed is the receiver prefix. Without one, both
-            // interfaces of a module are mounted at the same shape and it would have to guess —
-            // and a wrong guess translates a body with the other interface's rules, or skips the
-            // translation and hands a 2.2.1 document to a handler written against 2.3.0. Neither
-            // fails loudly, so the combination is refused here instead.
-            //
-            // This is a superset of `check_interface_conflict`, which only covers the modules
-            // whose two interfaces have the same *path arity*; version bridging cannot tell them
-            // apart for any module.
+        if self.versions.iter().any(|v| *v != crate::CANONICAL_VERSION) {
+            // The edge sees a path, not a route, so the receiver prefix is what tells it which
+            // interface a request addressed. Without one it would translate some bodies with the
+            // other interface's rules, and neither fails loudly.
             let doubled: Vec<String> = self
                 .mounted
                 .all()
@@ -2068,53 +2162,86 @@ impl OcpiRouter {
                 .collect();
             assert!(
                 self.config.receiver_prefix().is_some() || doubled.is_empty(),
-                "a router published as OCPI {} translates every body at the edge, and it \
-                 recognises a Receiver request by ServerConfig::receiver_path_prefix. With no \
-                 prefix and both interfaces of {} mounted, it cannot tell the two apart, so it \
-                 would translate some bodies with the wrong object's rules. Set a \
+                "a router serving a version other than OCPI {} translates every body at the edge, and \
+                 it recognises a Receiver request by ServerConfig::receiver_path_prefix. With no prefix \
+                 and both interfaces of {} mounted, it cannot tell the two apart. Set a \
                  receiver_path_prefix, or build one router per interface role.",
-                self.version,
+                crate::CANONICAL_VERSION,
                 doubled.join(", "),
             );
         }
-        let state = Arc::new(OcpiState {
-            tokens: self.tokens,
-            config: self.config,
-            base_url: self.base_url,
-            mounted: self.mounted,
-            version: self.version,
-        });
-        let details_state = Arc::clone(&state);
-        let versions_state = Arc::clone(&state);
 
-        let mut router = self
-            .router
-            .route(
-                "/",
-                get(async move |auth: Auth, here: Here, ids: Ids| -> Result<_, OcpiErrorResponse> {
-                    let context = context_of(auth, here, ids, Routing(None), &ModuleId::Versions)?;
-                    let ids = context.ids.clone();
-                    Ok(OcpiReply::ok(details_state.version_details()).with_ids(ids))
-                }),
-            )
+        let serves_legacy = self.versions.contains(&VersionNumber::V2_1_1);
+        let state_for = |version: &VersionNumber, base_url: Url| {
+            let mut config = self.config.clone();
+            // OCPI 2.1.1 predates the Base64 rule; `/versions` is read before the version is known.
+            config.quirks.accept_unencoded_token |=
+                *version == VersionNumber::V2_1_1 || (serves_legacy && base_url == self.root);
+            Arc::new(OcpiState {
+                tokens: Arc::clone(&self.tokens),
+                config,
+                base_url,
+                mounted: self.mounted.clone(),
+                version: version.clone(),
+                legacy: (*version == VersionNumber::V2_1_1).then(|| self.legacy.clone()).flatten(),
+            })
+        };
+
+        let listed: Vec<crate::v2_3_0::versions::Version> = self
+            .versions
+            .iter()
+            .map(|v| crate::v2_3_0::versions::Version::new(v.clone(), self.root.join(v.as_str())))
+            .collect();
+        let mut app = Router::new()
             .route(
                 "/versions",
-                get(async move |auth: Auth, here: Here, ids: Ids| -> Result<_, OcpiErrorResponse> {
-                    let context = context_of(auth, here, ids, Routing(None), &ModuleId::Versions)?;
-                    let ids = context.ids.clone();
-                    let versions = vec![crate::v2_3_0::versions::Version::new(
-                        versions_state.version.clone(),
-                        versions_state.base_url.clone(),
-                    )];
-                    Ok(OcpiReply::ok(versions).with_ids(ids))
+                get(async move |auth: Auth, ids: Ids| -> Result<_, OcpiErrorResponse> {
+                    auth.0
+                        .check_scope(&ModuleId::Versions)
+                        .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids.0.clone()))?;
+                    Ok(OcpiReply::ok(listed.clone()).with_ids(ids.0))
                 }),
             )
-            .with_state(Arc::clone(&state));
-        // Only when it has work to do: on a canonical router nothing is buffered or re-encoded.
-        if bridging {
-            router = router.layer(axum::middleware::from_fn_with_state(state, super::bridge::translate));
+            .with_state(state_for(&crate::CANONICAL_VERSION, self.root.clone()));
+
+        for version in &self.versions {
+            let state = state_for(version, self.root.join(version.as_str()));
+            let details = Arc::clone(&state);
+            let served = self
+                .router
+                .clone()
+                .route(
+                    "/",
+                    get(async move |auth: Auth, here: Here, ids: Ids| -> Result<_, OcpiErrorResponse> {
+                        let context = context_of(auth, here, ids, Routing(None), &ModuleId::Versions)?;
+                        Ok(OcpiReply::ok(details.wire_details()).with_ids(context.ids))
+                    }),
+                )
+                .with_state(Arc::clone(&state))
+                .layer(axum::middleware::from_fn_with_state(state, super::bridge::edge));
+            app = app.nest(&format!("/{version}"), served);
         }
-        router
+        app
+    }
+}
+
+impl OcpiState {
+    /// The version details as this version writes them: without `role` in OCPI 2.1.1.
+    fn wire_details(&self) -> serde_json::Value {
+        let details = self.version_details();
+        #[cfg(feature = "v2_1_1")]
+        if self.version == VersionNumber::V2_1_1 {
+            use crate::v2_1_1::versions::{Endpoint, VersionDetails};
+            let endpoints =
+                details.endpoints.into_iter().map(|e| Endpoint::new(e.identifier, e.url)).collect();
+            let legacy = VersionDetails {
+                version: details.version,
+                endpoints,
+                extensions: crate::types::Extensions::default(),
+            };
+            return serde_json::to_value(legacy).unwrap_or_default();
+        }
+        serde_json::to_value(details).unwrap_or_default()
     }
 }
 
@@ -2208,10 +2335,17 @@ pub struct CallbackUrls {
 }
 
 impl CallbackUrls {
-    /// Callback URLs under `base_url`, which must be the URL this party's router is published at.
+    /// Callback URLs under `base_url`: the URL of the version details the peer registered with,
+    /// `{root}/{version}`.
     #[must_use]
     pub const fn new(base_url: Url) -> Self {
         Self { base: base_url }
+    }
+
+    /// Callback URLs for a router published under `root`, in the version agreed with the peer.
+    #[must_use]
+    pub fn for_version(root: &Url, version: &VersionNumber) -> Self {
+        Self { base: root.join(version.as_str()) }
     }
 
     /// The base URL these callbacks are built from.
@@ -2285,21 +2419,25 @@ fn page_reply<T: crate::types::Validate>(page: Page<T>, state: &Arc<OcpiState>) 
 /// Builds the handler context, enforcing the `CREDENTIALS_TOKEN_A` scope rule.
 fn context_of(
     Auth(peer): Auth,
-    Here(endpoint): Here,
+    Here { endpoint, lossy }: Here,
     Ids(ids): Ids,
     Routing(routing): Routing,
     module: &ModuleId,
 ) -> Result<RequestContext, OcpiErrorResponse> {
     peer.check_scope(module).map_err(|e| OcpiErrorResponse::new(e).with_ids(ids.clone()))?;
-    Ok(RequestContext { peer, ids, routing, endpoint })
+    Ok(RequestContext { peer, ids, routing, endpoint, lossy })
 }
 
-/// The advertised URL of the endpoint a request arrived at, for [`RequestContext::endpoint`].
+/// What the edge knows about a request: the advertised URL of the endpoint it arrived at, for
+/// [`RequestContext::endpoint`], and what translating its body cost.
 ///
-/// Read from the path with the classification the edge translation uses, and turned into a URL
-/// with [`endpoint_path`] — the rule the routes were mounted with — so it is the URL the version
-/// details list for that interface.
-struct Here(Url);
+/// The URL is read from the path with the classification the edge translation uses, and turned
+/// into a URL with [`endpoint_path`] — the rule the routes were mounted with — so it is the URL
+/// the version details list for that interface.
+struct Here {
+    endpoint: Url,
+    lossy: crate::convert::Lossy,
+}
 
 impl axum::extract::FromRequestParts<Arc<OcpiState>> for Here {
     type Rejection = std::convert::Infallible;
@@ -2308,7 +2446,10 @@ impl axum::extract::FromRequestParts<Arc<OcpiState>> for Here {
         parts: &mut http::request::Parts,
         state: &Arc<OcpiState>,
     ) -> Result<Self, Self::Rejection> {
-        Ok(Self(state.endpoint_url(parts.uri.path())))
+        Ok(Self {
+            endpoint: state.endpoint_url(parts.uri.path()),
+            lossy: parts.extensions.remove::<crate::convert::Lossy>().unwrap_or_default(),
+        })
     }
 }
 
@@ -2433,8 +2574,7 @@ mod tests {
 
     fn router(config: ServerConfig) -> OcpiRouter {
         OcpiRouter::new(
-            VersionNumber::V2_3_0,
-            Url::new("https://cpo.example.com/ocpi/cpo/2.3.0").expect("a valid URL"),
+            Url::new("https://cpo.example.com/ocpi/cpo").expect("a valid URL"),
             Arc::new(super::super::InMemoryTokenStore::new()),
         )
         .with_config(config)
@@ -2488,7 +2628,8 @@ mod tests {
         let details = router(ServerConfig::default())
             .commands_receiver(Commands)
             .commands_sender(Commands)
-            .version_details();
+            .version_details(&VersionNumber::V2_3_0)
+            .expect("the canonical version is served by default");
         let url = |role| {
             details
                 .endpoints
@@ -2518,9 +2659,10 @@ mod tests {
         let state = OcpiState {
             tokens: r.tokens,
             config: r.config,
-            base_url: r.base_url,
+            base_url: r.root.join("2.2.1"),
             mounted: r.mounted,
             version: VersionNumber::V2_2_1,
+            legacy: None,
         };
         let receiver = state.endpoint_of("/receiver/commands/START_SESSION").unwrap();
         assert_eq!((receiver.0, receiver.1), (ModuleId::Commands, InterfaceRole::Receiver));
@@ -2581,10 +2723,10 @@ mod tests {
                 None => ServerConfig::default().one_router_per_role(),
             };
             let mut r = OcpiRouter::new(
-                version,
-                Url::new("https://cpo.example.com/ocpi/cpo/x").expect("a valid URL"),
+                Url::new("https://cpo.example.com/ocpi/cpo").expect("a valid URL"),
                 Arc::new(super::super::InMemoryTokenStore::new()),
             )
+            .versions([version])
             .with_config(config);
             // Tokens is not path-ambiguous, so nothing else refuses this combination.
             r.mounted.add(ModuleId::Tokens, InterfaceRole::Sender);
@@ -2597,6 +2739,43 @@ mod tests {
         assert!(
             build(VersionNumber::V2_3_0, None).is_ok(),
             "a canonical router translates nothing, so it never had this problem",
+        );
+    }
+
+    /// OCPI 2.1.1 lists one endpoint per module: the interface the declared role serves.
+    #[test]
+    fn a_2_1_1_partner_is_shown_one_endpoint_per_module_for_the_role_this_party_holds() {
+        use crate::v2_3_0::types::Role;
+        let party = crate::types::PartyRef::new("NL", "TNM").unwrap();
+        let listed = |role| {
+            let details = router(ServerConfig::default())
+                .serve_2_1_1_as(PartyRole::new(party.clone(), role))
+                .commands_receiver(Commands)
+                .commands_sender(Commands)
+                .version_details(&VersionNumber::V2_1_1)
+                .expect("2.1.1 is served");
+            details.endpoints.iter().map(|e| e.url.as_str().to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(listed(Role::Cpo), ["https://cpo.example.com/ocpi/cpo/2.1.1/receiver/commands"]);
+        assert_eq!(listed(Role::Emsp), ["https://cpo.example.com/ocpi/cpo/2.1.1/commands"]);
+    }
+
+    #[test]
+    fn a_router_refuses_to_start_with_a_version_it_cannot_serve() {
+        let build = |r: OcpiRouter| std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || r.build()));
+        assert!(build(router(ServerConfig::default()).versions([VersionNumber::V2_2])).is_err());
+        assert!(
+            build(router(ServerConfig::default()).versions([VersionNumber::V2_1_1])).is_err(),
+            "2.1.1 needs to be told who this party is"
+        );
+        let us = PartyRole::new(
+            crate::types::PartyRef::new("NL", "TNM").unwrap(),
+            crate::v2_3_0::types::Role::Cpo,
+        );
+        assert_eq!(
+            build(router(ServerConfig::default()).serve_2_1_1_as(us)).is_ok(),
+            cfg!(feature = "v2_1_1"),
+            "served exactly when the build has the 2.1.1 model",
         );
     }
 

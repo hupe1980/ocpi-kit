@@ -54,13 +54,16 @@ enum Command {
         #[arg(long, default_value = "2.3.0")]
         version: SupportedVersion,
     },
-    /// Fetch a peer's supported versions and the details of the newest common one.
+    /// Fetch a peer's supported versions and the endpoints of one of them.
     Versions {
         /// The peer's `/versions` URL.
         url: String,
         /// The credentials token to authenticate with.
         #[arg(long, env = "OCPI_TOKEN")]
         token: String,
+        /// The version the token is registered in; the newest one in common when absent.
+        #[arg(long)]
+        version: Option<SupportedVersion>,
         /// Send the token without Base64, for a 2.1.1 or 2.2 peer.
         #[arg(long)]
         unencoded_token: bool,
@@ -73,6 +76,9 @@ enum Command {
         /// registration.
         #[arg(long, env = "OCPI_TOKEN")]
         token: String,
+        /// The version the token is registered in; the newest one in common when absent.
+        #[arg(long)]
+        version: Option<SupportedVersion>,
         /// Send the token without Base64, for a 2.1.1 or 2.2 peer.
         #[arg(long)]
         unencoded_token: bool,
@@ -95,6 +101,9 @@ enum Command {
         /// The credentials token to authenticate with.
         #[arg(long, env = "OCPI_TOKEN")]
         token: String,
+        /// The version the token is registered in; the newest one in common when absent.
+        #[arg(long)]
+        version: Option<SupportedVersion>,
         /// The party to send `OCPI-from-*` as, written `NL/TNM`.
         #[arg(long, default_value = "NL/TNM")]
         from: String,
@@ -181,9 +190,10 @@ enum Command {
         /// Which role the mock fills, which decides the party it speaks as.
         #[arg(long, value_enum, default_value = "cpo")]
         role: MockRole,
-        /// Which OCPI version to publish. A 2.2.1 mock answers 2.2.1 bytes.
-        #[arg(long, default_value = "2.3.0")]
-        version: MockVersion,
+        /// Which OCPI versions to serve; repeat it for several. Each is answered in its own wire
+        /// format under `/{version}`, and the partner token is registered in the first.
+        #[arg(long = "version", default_value = "2.3.0")]
+        versions: Vec<MockVersion>,
         /// Start with no objects at all, rather than one of each.
         #[arg(long)]
         empty: bool,
@@ -219,6 +229,8 @@ enum MockRole {
 /// The versions `serve-mock` can publish — the ones this build can write on the wire.
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum MockVersion {
+    #[value(name = "2.1.1")]
+    V2_1_1,
     #[value(name = "2.2.1")]
     V2_2_1,
     #[value(name = "2.3.0")]
@@ -228,6 +240,7 @@ enum MockVersion {
 impl From<MockVersion> for VersionNumber {
     fn from(value: MockVersion) -> Self {
         match value {
+            MockVersion::V2_1_1 => Self::V2_1_1,
             MockVersion::V2_2_1 => Self::V2_2_1,
             MockVersion::V2_3_0 => Self::V2_3_0,
         }
@@ -354,17 +367,27 @@ fn run(cli: Cli) -> Fallible {
         Command::Lint { tariff, profile, json } => lint(&tariff, profile, json),
         Command::Convert { file, object, from, to } => convert(&file, object, from, to),
         Command::Schema { object, version } => schema(object, version),
-        Command::Versions { url, token, unencoded_token } => {
-            block_on(versions(&url, &token, unencoded_token, cli.insecure))
+        Command::Versions { url, token, version, unencoded_token } => {
+            block_on(versions(&url, &token, version, unencoded_token, cli.insecure))
         }
-        Command::Conformance { url, token, unencoded_token, limit, no_auth_checks, no_fail } => block_on(
-            conformance(&url, &token, unencoded_token, limit, !no_auth_checks, no_fail, cli.insecure),
-        ),
-        Command::Pull { module, url, token, from, since, limit, max } => {
-            block_on(pull(module, &url, &token, &from, since.as_deref(), limit, max, cli.insecure))
+        Command::Conformance { url, token, version, unencoded_token, limit, no_auth_checks, no_fail } => {
+            block_on(conformance(
+                &url,
+                &token,
+                version,
+                unencoded_token,
+                limit,
+                !no_auth_checks,
+                no_fail,
+                cli.insecure,
+            ))
         }
-        Command::ServeMock { bind, base_url, role, version, empty } => {
-            block_on(serve_mock(&bind, base_url.as_deref(), role, version.into(), !empty))
+        Command::Pull { module, url, token, version, from, since, limit, max } => {
+            block_on(pull(module, &url, &token, version, &from, since.as_deref(), limit, max, cli.insecure))
+        }
+        Command::ServeMock { bind, base_url, role, versions, empty } => {
+            let versions: Vec<VersionNumber> = versions.into_iter().map(Into::into).collect();
+            block_on(serve_mock(&bind, base_url.as_deref(), role, &versions, !empty))
         }
     }
 }
@@ -771,7 +794,25 @@ fn client_for(insecure: bool) -> Result<OcpiClient, Box<dyn std::error::Error>> 
     Ok(OcpiClient::with_config(config)?)
 }
 
-async fn versions(url: &str, token: &str, unencoded: bool, insecure: bool) -> Fallible {
+/// The version the caller's token is registered in, or the newest in common.
+async fn select(
+    discovered: ocpi_kit::client::Discovered,
+    transport: &ocpi_kit::client::Transport,
+    version: Option<SupportedVersion>,
+) -> Result<ocpi_kit::client::Selected, ocpi_kit::transport::OcpiError> {
+    match version {
+        Some(version) => discovered.select(transport, &version.into()).await,
+        None => discovered.select_best(transport).await,
+    }
+}
+
+async fn versions(
+    url: &str,
+    token: &str,
+    version: Option<SupportedVersion>,
+    unencoded: bool,
+    insecure: bool,
+) -> Fallible {
     let client = client_for(insecure)?;
     let mut registration = Registration::new(Url::new(url)?, CredentialsToken::new(token)?);
     if unencoded {
@@ -789,7 +830,7 @@ async fn versions(url: &str, token: &str, unencoded: bool, insecure: bool) -> Fa
     }
     println!("  (* = this build can speak it)");
 
-    let selected = discovered.select_best(client.transport()).await?;
+    let selected = select(discovered, client.transport(), version).await?;
     println!("\nendpoints for OCPI {}:", selected.version());
     for endpoint in &selected.details().endpoints {
         println!("  {:<22} {:<8} {}", endpoint.identifier.as_str(), endpoint.role, endpoint.url);
@@ -803,10 +844,11 @@ async fn versions(url: &str, token: &str, unencoded: bool, insecure: bool) -> Fa
     Ok(())
 }
 
-#[allow(clippy::fn_params_excessive_bools)]
+#[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
 async fn conformance(
     url: &str,
     token: &str,
+    version: Option<SupportedVersion>,
     unencoded: bool,
     limit: u64,
     auth_checks: bool,
@@ -817,6 +859,9 @@ async fn conformance(
     let mut run = Conformance::new(Url::new(url)?, CredentialsToken::new(token)?)
         .with_page_limit(limit)
         .with_auth_checks(auth_checks);
+    if let Some(version) = version {
+        run = run.with_version(version.into());
+    }
     if unencoded {
         let mut quirks = Quirks::default();
         quirks.send_unencoded_token = true;
@@ -845,6 +890,7 @@ async fn pull(
     module: PullModule,
     url: &str,
     token: &str,
+    version: Option<SupportedVersion>,
     from: &str,
     since: Option<&str>,
     limit: Option<u64>,
@@ -852,14 +898,10 @@ async fn pull(
     insecure: bool,
 ) -> Fallible {
     let client = client_for(insecure)?;
-    let details = Registration::new(Url::new(url)?, CredentialsToken::new(token)?)
-        .discover(client.transport())
-        .await?
-        .select_best(client.transport())
-        .await?
-        // The peer already registered us out of band; reuse the token for the pull.
-        .details()
-        .clone();
+    let discovered =
+        Registration::new(Url::new(url)?, CredentialsToken::new(token)?).discover(client.transport()).await?;
+    // The peer already registered us out of band; reuse the token for the pull.
+    let details = select(discovered, client.transport(), version).await?.details().clone();
 
     // The version that was negotiated, not the one this build prefers: it decides the
     // interoperability quirks and, for a typed pull, the translation into the canonical model.
@@ -912,10 +954,9 @@ async fn serve_mock(
     bind: &str,
     base_url: Option<&str>,
     role: MockRole,
-    version: VersionNumber,
+    versions: &[VersionNumber],
     seeded: bool,
 ) -> Fallible {
-    use ocpi_kit::server::OcpiRouter;
     use ocpi_kit::testkit::MockPeer;
 
     let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -929,13 +970,22 @@ async fn serve_mock(
         MockRole::Emsp => MockPeer::msp(base.clone()),
     };
     let peer = if seeded { peer.seeded() } else { peer };
-    let app = peer.mount(OcpiRouter::new(version.clone(), base.clone(), peer.token_store())).build();
+    let app = peer.router(versions).build();
 
-    eprintln!("ocpi-kit mock {role:?} speaking OCPI {version} as {}", peer.party());
+    let spoken = versions.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+    eprintln!("ocpi-kit mock {role:?} speaking OCPI {spoken} as {}", peer.party());
     eprintln!("  listening on   http://{address}");
     eprintln!("  published as   {base}");
     eprintln!("  versions       {}", base.join("versions"));
-    eprintln!("  token          {} (also -a, as CREDENTIALS_TOKEN_A)", ocpi_kit::testkit::test_token("c"));
+    eprintln!(
+        "  token          {TOKEN_C}, registered in OCPI {} (test-token-a as CREDENTIALS_TOKEN_A)",
+        versions[0]
+    );
+    for version in &versions[1..] {
+        eprintln!(
+            "                 test-token-{version}, registered in OCPI {version} (--version {version})"
+        );
+    }
     eprintln!();
     eprintln!("  ocpi conformance {} --token {}", base.join("versions"), TOKEN_C);
     axum::serve(listener, app).await?;
