@@ -133,19 +133,16 @@ where
         }
 
         let mut merged = serde_json::to_value(target)
-            .map_err(|e| OcpiError::Decode { path: "/".to_owned(), message: e.to_string() })?;
+            .map_err(|e| OcpiError::Decode { path: String::new(), message: e.to_string() })?;
         merge(&mut merged, &self.body);
 
-        let updated: T = serde_json::from_value(merged).map_err(|e| OcpiError::Decode {
-            path: "/".to_owned(),
-            message: format!(
-                "the patched object is no longer a valid object: {e}; \
-                 a PATCH may not remove a required field"
-            ),
+        let updated: T = crate::decode::from_value(&merged).map_err(|e| OcpiError::Decode {
+            path: e.pointer,
+            message: format!("the patched object is no longer a valid object: {}", e.message),
         })?;
 
         updated.validate().map_err(|violations: Violations| OcpiError::Decode {
-            path: violations.as_slice().first().map_or("/", |v| v.pointer.as_str()).to_owned(),
+            path: violations.as_slice().first().map_or("", |v| v.pointer.as_str()).to_owned(),
             message: format!("the patched object no longer conforms: {violations}"),
         })?;
 

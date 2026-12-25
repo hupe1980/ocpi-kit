@@ -6,7 +6,7 @@ default-members = ["."]
 
 [package]
 name = "ocpi-kit"
-version = "0.12.2"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.96"
 description = "OCPI (Open Charge Point Interface) for Rust and EV roaming: exact models for OCPI 2.3.0 edition 2, 2.2.1 and 2.1.1, async client, axum server, roaming hub, invoice reconciliation, eMAID and EVSE ID parsing, and an auditable tariff engine."
@@ -32,6 +32,7 @@ bon = { version = "3.10.0", optional = true }
 # transport
 base64 = { version = "0.23.1", optional = true }
 http = { version = "1.5.0", optional = true }
+serde_path_to_error = { version = "0.1.20", optional = true }
 subtle = { version = "2.6.1", optional = true }
 url = "2.5.9"
 uuid = { version = "1.26.0", optional = true, features = ["v4"] }
@@ -46,7 +47,6 @@ reqwest = { version = "0.13.4", optional = true, default-features = false, featu
     "http2",
     "charset",
 ] }
-serde_path_to_error = { version = "0.1.20", optional = true }
 tokio = { version = "1.53.1", optional = true, features = ["time", "rt", "sync", "net"] }
 tracing = { version = "0.1.44", optional = true }
 
@@ -97,7 +97,7 @@ bookings = ["v2_3_0"]
 
 # ---- layers ------------------------------------------------------------
 ## Envelope, headers, credentials tokens, pagination, routing, URL builders, PATCH.
-transport = ["dep:thiserror", "dep:base64", "dep:http", "dep:subtle", "dep:uuid", "dep:zeroize"]
+transport = ["dep:thiserror", "dep:serde_path_to_error", "dep:base64", "dep:http", "dep:subtle", "dep:uuid", "dep:zeroize"]
 ## Async OCPI client on top of `reqwest`.
 ##
 ## The layers above `transport` all speak the 2.3.0 model — it is the canonical one, and the
@@ -111,7 +111,6 @@ client = [
     "dep:futures-core",
     "dep:futures-util",
     "dep:reqwest",
-    "dep:serde_path_to_error",
     "dep:tokio",
     "dep:tracing",
 ]
@@ -124,7 +123,6 @@ server = [
     "dep:tower",
     "dep:tokio",
     "dep:tracing",
-    "dep:serde_path_to_error",
 ]
 ## Hub: authenticated ingress with `OCPI-from` checks, routing table, forwarder, broadcast push,
 ## GET-All merge, version bridging.
@@ -133,7 +131,7 @@ hub = ["client", "server"]
 ##
 ## It converts *between* two models, so it declares both: a feature that only compiles when some
 ## other feature happens to be on is not a feature.
-convert = ["v2_2_1", "v2_3_0", "dep:thiserror"]
+convert = ["v2_2_1", "v2_3_0", "dep:thiserror", "dep:serde_path_to_error"]
 ## Auditable tariff/pricing engine.
 tariffs = ["v2_3_0", "dep:thiserror", "dep:tzdb", "dep:tz-rs"]
 ## Sample objects in every modelled version, a seeded generator of valid objects and of valid

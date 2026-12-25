@@ -161,14 +161,11 @@ pub enum PricingError {
     /// The Location's time zone could not be resolved.
     #[error("time zone: {0}")]
     TimeZone(String),
-    /// An input value is too large to price with, so the arithmetic would overflow.
+    /// An input value is too large to price with, so the arithmetic could overflow.
     ///
-    /// Every quantity and price this engine works on is peer-supplied: a CDR arrives from a CPO
-    /// and is priced by an eMSP that did not write it. A `price` of 10^27 is not a tariff, it is
-    /// an input that would make an exact-decimal multiplication overflow — and overflow in
-    /// `rust_decimal` is a **panic**, which inside a hub or a reconciliation run takes down work
-    /// that has nothing to do with this CDR. So the bound is checked before any arithmetic
-    /// happens, and named.
+    /// The quantities and prices are a partner's, and overflow in `rust_decimal` is a **panic**.
+    /// So a quantity or a price above a billion, a VAT above 10 000 % and a price limit above
+    /// 10^12 are refused before any arithmetic happens, and named.
     #[error("{what} is {value}, which is beyond the {limit} this engine will price")]
     OutOfRange {
         /// Which value was out of range.
@@ -1083,12 +1080,7 @@ mod tests {
 
     #[test]
     fn a_price_no_arithmetic_can_hold_is_refused_rather_than_panicking() {
-        let t = tariff(vec![element(vec![component(
-            TariffDimensionType::Energy,
-            "10000000000000000000000000",
-            None,
-            1,
-        )])]);
+        let t = tariff(vec![element(vec![component(TariffDimensionType::Energy, "1000000001", None, 1)])]);
         let session =
             PricedSession::new(dt("2024-01-15T10:00:00Z"), TimeZone::utc()).with_period(PricedPeriod {
                 energy_kwh: n("20"),
@@ -1098,6 +1090,58 @@ mod tests {
         let error = PricingEngine::new().price(&session, &[t]).unwrap_err();
         assert!(matches!(error, PricingError::OutOfRange { .. }), "{error}");
         assert!(error.to_string().contains("element 0 component 0"), "{error}");
+    }
+
+    #[test]
+    fn the_largest_inputs_are_priced_exactly_and_one_more_is_refused() {
+        let price =
+            |quantity: &str, price: &str, vat: &str| {
+                let mut t =
+                    tariff(vec![element(vec![component(TariffDimensionType::Energy, price, Some(vat), 1)])]);
+                t.tax_included = TaxIncluded::No;
+                let session = PricedSession::new(dt("2024-01-15T10:00:00Z"), TimeZone::utc()).with_period(
+                    PricedPeriod { energy_kwh: n(quantity), ..PricedPeriod::new(dt("2024-01-15T10:00:00Z")) },
+                );
+                PricingEngine::new().price(&session, &[t])
+            };
+        let (billion, vat) = ("1000000000", "10000");
+        let b = price(billion, billion, vat).unwrap();
+        // 10^18, and a hundred times that in tax.
+        assert_eq!(b.total_excl_vat.to_string(), "1000000000000000000");
+        assert_eq!(b.total_incl_vat.to_string(), "101000000000000000000");
+        for (quantity, unit, rate, named) in [
+            ("1000000000.1", billion, vat, "ENERGY"),
+            (billion, "1000000000.1", vat, "price"),
+            (billion, billion, "10000.1", "VAT"),
+        ] {
+            let error = price(quantity, unit, rate).unwrap_err();
+            assert!(matches!(error, PricingError::OutOfRange { .. }), "{error}");
+            assert!(error.to_string().contains(named), "{error}");
+        }
+    }
+
+    /// A CDR may hold as many periods as its body has room for, so the work per period must not
+    /// depend on how many came before it. Adding up the energy again for each took minutes here.
+    #[test]
+    fn a_hundred_thousand_periods_are_priced_in_one_pass() {
+        let start = dt("2024-01-15T10:00:00Z");
+        let mut session = PricedSession::new(start, TimeZone::utc());
+        for second in 0..100_000 {
+            session = session.with_period(PricedPeriod {
+                energy_kwh: n("0.001"),
+                ..PricedPeriod::new(DateTime::from_unix_timestamp(start.unix_timestamp() + second).unwrap())
+            });
+        }
+        // 0.10 up to the first 50 kWh, 0.30 from there on.
+        let mut first = element(vec![component(TariffDimensionType::Energy, "0.10", None, 1)]);
+        first.restrictions = Some(TariffRestrictions { max_kwh: Some(n("50")), ..Default::default() });
+        let rest = element(vec![component(TariffDimensionType::Energy, "0.30", None, 1)]);
+        let policy = PricingPolicy { component_decimals: 6, ..PricingPolicy::default() };
+
+        let began = std::time::Instant::now();
+        let b = PricingEngine::with_policy(policy).price(&session, &[tariff(vec![first, rest])]).unwrap();
+        assert_eq!(b.total_excl_vat, n("20.00"));
+        assert!(began.elapsed().as_secs() < 20, "took {:?}", began.elapsed());
     }
 
     /// The boundaries the specification spells out as inclusive or exclusive, one test each.

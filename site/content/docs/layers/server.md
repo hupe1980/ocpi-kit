@@ -42,8 +42,12 @@ endpoint are generated, not implemented.
   to one role asks `context.requester_holds(Role::Cpo)` — the `OCPI-from-*` party, checked against
   the registration. Build the token-store entry with
   `AuthenticatedPeer::from_credentials`. Roles come from the registration, never from a header.
-* **`X-Request-ID` and `X-Correlation-ID`.** Echoed on every response, generated when the peer
-  forgot them.
+* **`X-Request-ID` and `X-Correlation-ID`.** Echoed on every response, generated once when the peer
+  forgot them. Each request is a [span](@/docs/reference/telemetry.md) with its ids, platform, parties and
+  outcome.
+* **Refusals a partner can act on.** A body that does not decode is `2001` and names the field as a JSON
+  Pointer (`/evses/0/uid`), the same one whichever version the partner speaks. An unknown path or a wrong
+  method is a `404` or `405` with an OCPI envelope.
 * **Version details.** `/versions` and the version-details endpoint are generated from exactly what
   was mounted, so discovery cannot disagree with reality.
 * **The PATCH rule.** A patch without `last_updated` never reaches a handler.

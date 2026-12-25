@@ -1,7 +1,7 @@
 +++
 title = "Testkit"
 weight = 70
-description = "The ocpi-kit testkit: OCPI sample objects in 2.3.0, 2.2.1 and 2.1.1, a seeded generator of valid and deliberately broken documents, in-memory stores, and MockPeer, a conformant party."
+description = "Test an OCPI integration in Rust: sample objects for every version, a seeded generator of valid and broken documents, in-memory stores and MockPeer."
 
 [extra]
 seo_title = "Test an OCPI integration: samples, generator and mock peer"

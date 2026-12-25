@@ -162,7 +162,7 @@ impl<S: PagePolicy> FromRequestParts<S> for Page {
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let Query(query) = Query::<PageQuery>::from_request_parts(parts, state).await.map_err(|e| {
-            OcpiErrorResponse::new(OcpiError::Decode { path: "?".to_owned(), message: e.body_text() })
+            OcpiErrorResponse::new(OcpiError::Decode { path: String::new(), message: e.body_text() })
         })?;
         // The handler is given a limit it can honour literally. A peer asking for `?limit=100000`
         // gets the server's own maximum instead, which is the number `X-Limit` on the way back
@@ -217,7 +217,7 @@ where
 
         if !state.accepts_content_type(request.headers()) {
             return Err(OcpiErrorResponse::new(OcpiError::Decode {
-                path: "Content-Type".to_owned(),
+                path: String::new(),
                 message: format!(
                     "Content-Type SHALL be set to {APPLICATION_JSON} for any request that \
                      contains a message body"
@@ -230,44 +230,10 @@ where
             .await
             .map_err(|e| OcpiErrorResponse::new(OcpiError::Transport(e.body_text())).with_ids(ids.clone()))?;
 
-        // One parse, and `serde_json` says which kind of failure it was. Deserialising twice —
-        // once as `IgnoredAny` to classify and once for real — doubles the cost of every request
-        // on the largest bodies in the protocol, and a page of Locations is the largest body in
-        // the protocol.
-        let mut de = serde_json::Deserializer::from_slice(&bytes);
-        let value =
-            serde_path_to_error::deserialize(&mut de).map_err(|e| decode_rejection(e, &ids)).map(OcpiJson)?;
-        // `serde_path_to_error` stops at the end of the value it decoded, so trailing bytes are
-        // still to be refused: `{"a":1}garbage` is not a JSON document.
-        de.end().map_err(|e| {
-            OcpiErrorResponse::new(OcpiError::MalformedJson(e.to_string())).with_ids(ids.clone())
-        })?;
-        Ok(value)
+        crate::decode::from_slice(&bytes)
+            .map(OcpiJson)
+            .map_err(|e| OcpiErrorResponse::new(OcpiError::from(e)).with_ids(ids))
     }
-}
-
-/// Turns a decode failure into the answer the specification prescribes for it.
-///
-/// > *The transport layer ends after a message is correctly parsed into a (semantically
-/// > unvalidated) JSON structure. When a message does not contain a valid JSON string, the HTTP
-/// > error `400 - Bad request` MUST be returned.*
-///
-/// So a **syntax** error is an HTTP 400 and a **data** error — valid JSON that is not this object
-/// — is a `2001` inside a `200`, with the JSON path to the value that did not fit.
-fn decode_rejection(
-    error: serde_path_to_error::Error<serde_json::Error>,
-    ids: &RequestIds,
-) -> OcpiErrorResponse {
-    use serde_json::error::Category;
-    let path = format!("/{}", error.path());
-    let inner = error.into_inner();
-    let response = match inner.classify() {
-        Category::Syntax | Category::Eof | Category::Io => {
-            OcpiErrorResponse::new(OcpiError::MalformedJson(inner.to_string()))
-        }
-        Category::Data => OcpiErrorResponse::new(OcpiError::Decode { path, message: inner.to_string() }),
-    };
-    response.with_ids(ids.clone())
 }
 
 /// A JSON Merge Patch body.

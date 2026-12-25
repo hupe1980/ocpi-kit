@@ -343,7 +343,7 @@ impl<'a> ModuleClient<'a> {
             return Ok(None);
         }
         let value = serde_json::to_value(body)
-            .map_err(|e| OcpiError::Decode { path: "/".to_owned(), message: e.to_string() })?;
+            .map_err(|e| OcpiError::Decode { path: String::new(), message: e.to_string() })?;
         Ok(Some(self.peer.outbound_at(kind, value, location).map_err(|e| bridge_error(e, kind))?.value))
     }
 
@@ -1711,14 +1711,14 @@ fn check_place(path: &[&str], named: &CiString<36>, location: &Location) -> Resu
 }
 
 /// Turns a translation failure into the OCPI error a caller can act on.
-fn bridge_error(error: BridgeError, kind: ObjectKind) -> OcpiError {
+pub(super) fn bridge_error(error: BridgeError, kind: ObjectKind) -> OcpiError {
     match error {
         BridgeError::Unsupported { from, to } => OcpiError::Unsupported(format!(
             "this build has no conversions between OCPI {from} and OCPI {to}, so a {kind} cannot \
              be carried between them"
         )),
-        BridgeError::Decode { version, message, .. } => OcpiError::Decode {
-            path: "/".to_owned(),
+        BridgeError::Decode { version, pointer, message, .. } => OcpiError::Decode {
+            path: pointer,
             message: format!("the peer's OCPI {version} {kind} could not be read: {message}"),
         },
         BridgeError::PartiesRequired { .. } => OcpiError::Unsupported(format!(
@@ -1733,8 +1733,7 @@ fn bridge_error(error: BridgeError, kind: ObjectKind) -> OcpiError {
 
 /// Decodes a translated document into the canonical type it is now written as.
 fn decode<T: DeserializeOwned>(value: serde_json::Value) -> Result<T, OcpiError> {
-    serde_path_to_error::deserialize(value)
-        .map_err(|e| OcpiError::Decode { path: e.path().to_string(), message: e.into_inner().to_string() })
+    Ok(crate::decode::from_value(&value)?)
 }
 
 /// Convenience: `RequestIds` for a caller that wants to correlate several requests.

@@ -164,10 +164,14 @@ impl PricingEngine {
             ));
         }
 
+        // Carried along rather than added up again for each period, which a CDR of a hundred
+        // thousand periods would turn into minutes of work.
+        let mut energy_so_far = Number::ZERO;
         for (index, period) in session.periods.iter().enumerate() {
             let tariff = Self::select_tariff(session, period, tariffs)?;
-            let context = RestrictionContext::build(session, index, period)?;
-            let end_context = RestrictionContext::build_at_end(session, index, period)?;
+            let context = RestrictionContext::build(session, period, energy_so_far)?;
+            energy_so_far = energy_so_far + period.energy_kwh;
+            let end_context = RestrictionContext::build_at_end(session, index, period, energy_so_far)?;
 
             for (dimension, quantity, reserving) in period_quantities(period) {
                 if quantity.is_zero() {
@@ -386,10 +390,18 @@ impl PricingEngine {
                 // remainder rather than a second rounding of the rate, so that net + tax is
                 // exactly the amount the price component states — which is the number the driver
                 // was quoted.
-                let divisor = Number::ONE + rate / Number::from(100u32);
-                if divisor.is_zero() {
+                if rate <= Number::from(-99i32) {
+                    // At -99 % and below there is no net amount to find: it runs away towards
+                    // infinity and then changes sign.
+                    note_once(
+                        notes,
+                        PricingNoteCode::NegativeTax,
+                        "a price that includes tax names a VAT percentage of -99 or less, from which \
+                         no pre-tax amount follows; the amount is reported as stated, without tax",
+                    );
                     return (stated, Number::ZERO);
                 }
+                let divisor = Number::ONE + rate / Number::from(100u32);
                 let net = self.policy.round_component(stated / divisor);
                 (net, stated - net)
             }
@@ -696,9 +708,11 @@ impl PricingEngine {
             if i == last {
                 line.amount = owed - running;
             } else {
-                line.amount = self.policy.round_currency(
-                    line.amount.checked_mul(owed).and_then(|v| v.checked_div(current)).unwrap_or(owed),
-                );
+                // Lines of opposite sign can nearly cancel out, and dividing by what is left of
+                // them is not a share of anything.
+                let share = line.amount.checked_mul(owed).and_then(|v| v.checked_div(current));
+                let share = share.filter(|v| v.abs() <= Number::MAX).unwrap_or(owed);
+                line.amount = self.policy.round_currency(share);
                 running = running + line.amount;
             }
         }
@@ -745,21 +759,18 @@ impl PricingEngine {
                 None => None,
             }
         };
-        let active: Vec<&Tariff> = tariffs.iter().filter(|t| t.is_active_at(at)).collect();
-        if active.is_empty() {
-            return Err(PricingError::NoActiveTariff(at));
-        }
+        let mut active = tariffs.iter().filter(|t| t.is_active_at(at));
         // Prefer a tariff whose `type` matches the preference; then one with no `type`, which
         // "is valid for all sessions"; then whatever is left.
         if let Some(wanted) = wanted
-            && let Some(t) = active.iter().find(|t| t.tariff_type.as_ref() == Some(&wanted))
+            && let Some(t) = active.clone().find(|t| t.tariff_type.as_ref() == Some(&wanted))
         {
             return Ok(t);
         }
-        if let Some(t) = active.iter().find(|t| t.tariff_type.is_none()) {
+        if let Some(t) = active.clone().find(|t| t.tariff_type.is_none()) {
             return Ok(t);
         }
-        Ok(active[0])
+        active.next().ok_or(PricingError::NoActiveTariff(at))
     }
 }
 
@@ -821,53 +832,61 @@ fn note_once(notes: &mut Vec<PricingNote>, code: PricingNoteCode, message: &str)
     }
 }
 
-/// The largest magnitude this engine will price.
-///
-/// A trillion of any currency unit, kWh or hour is past every real session by many orders of
-/// magnitude, and it leaves the products and sums below three orders of magnitude of headroom
-/// inside what a `Decimal` holds (about 7.9 × 10^28). See [`PricingError::OutOfRange`].
-const MAX_MAGNITUDE: i64 = 1_000_000_000_000;
+/// The largest quantity, and the largest price per unit, this engine will price: a billion.
+const MAX_FACTOR: i64 = 1_000_000_000;
+
+/// The largest VAT percentage it will price with.
+const MAX_VAT: i64 = 10_000;
+
+/// The largest price limit it will apply.
+const MAX_LIMIT: i64 = 1_000_000_000_000;
 
 /// Refuses input that would make the arithmetic below overflow.
 ///
 /// `rust_decimal` **panics** on overflow, and both the quantities and the prices here come off a
-/// peer's CDR and a peer's Tariff. A panic in a reconciliation run over a month of CDRs loses the
-/// whole run; a panic inside a hub's task loses somebody else's message. So the bound is checked
-/// once, up front, and reported with the value that broke it.
+/// peer's CDR and a peer's Tariff. The range of a decoded [`Number`] covers a product of two; this
+/// engine multiplies three, quantity × price × VAT, and sums the products. Within these bounds
+/// each is at most 10^20, which leaves a `Decimal` (7.9 × 10^28) room for a hundred million of
+/// them.
 fn check_range(session: &PricedSession, tariffs: &[Tariff]) -> Result<(), PricingError> {
-    let limit = Number::from(MAX_MAGNITUDE);
-    let check = |what: &str, value: Number| -> Result<(), PricingError> {
+    // Named only when refused: this runs for every period of every CDR.
+    fn check(value: Number, limit: i64, what: impl FnOnce() -> String) -> Result<(), PricingError> {
+        let limit = Number::from(limit);
         if value.abs() > limit {
-            return Err(PricingError::OutOfRange { what: what.to_owned(), value, limit });
+            return Err(PricingError::OutOfRange { what: what(), value, limit });
         }
         Ok(())
-    };
+    }
     for (index, period) in session.periods.iter().enumerate() {
-        check(&format!("the ENERGY of Charging Period {index}"), period.energy_kwh)?;
-        check(&format!("the TIME of Charging Period {index}"), period.charging_hours)?;
-        check(&format!("the PARKING_TIME of Charging Period {index}"), period.parking_hours)?;
-        check(&format!("the RESERVATION_TIME of Charging Period {index}"), period.reservation_hours)?;
+        for (dimension, quantity) in [
+            ("ENERGY", period.energy_kwh),
+            ("TIME", period.charging_hours),
+            ("PARKING_TIME", period.parking_hours),
+            ("RESERVATION_TIME", period.reservation_hours),
+        ] {
+            check(quantity, MAX_FACTOR, || format!("the {dimension} of Charging Period {index}"))?;
+        }
     }
     for tariff in tariffs {
         for (e, element) in tariff.elements.iter().enumerate() {
             for (c, component) in element.price_components.iter().enumerate() {
-                check(
-                    &format!("the price of tariff {} element {e} component {c}", tariff.id),
-                    component.price,
-                )?;
+                check(component.price, MAX_FACTOR, || {
+                    format!("the price of tariff {} element {e} component {c}", tariff.id)
+                })?;
                 if let Some(vat) = component.vat {
-                    check(&format!("the VAT of tariff {} element {e} component {c}", tariff.id), vat)?;
+                    check(vat, MAX_VAT, || {
+                        format!("the VAT of tariff {} element {e} component {c}", tariff.id)
+                    })?;
                 }
             }
         }
-        for (name, limit_price) in
-            [("min_price", tariff.min_price.as_ref()), ("max_price", tariff.max_price.as_ref())]
-        {
-            if let Some(price) = limit_price {
-                check(&format!("the {name}.before_taxes of tariff {}", tariff.id), price.before_taxes)?;
-                if let Some(after) = price.after_taxes {
-                    check(&format!("the {name}.after_taxes of tariff {}", tariff.id), after)?;
-                }
+        for (name, limit) in [("min_price", &tariff.min_price), ("max_price", &tariff.max_price)] {
+            let Some(limit) = limit else { continue };
+            check(limit.before_taxes, MAX_LIMIT, || {
+                format!("the {name}.before_taxes of tariff {}", tariff.id)
+            })?;
+            if let Some(after) = limit.after_taxes {
+                check(after, MAX_LIMIT, || format!("the {name}.after_taxes of tariff {}", tariff.id))?;
             }
         }
     }
@@ -907,14 +926,19 @@ struct RestrictionContext {
 }
 
 impl RestrictionContext {
-    fn build(session: &PricedSession, index: usize, period: &PricedPeriod) -> Result<Self, PricingError> {
+    /// The context at the start of `period`, `energy_so_far` having been consumed before it.
+    fn build(
+        session: &PricedSession,
+        period: &PricedPeriod,
+        energy_so_far: Number,
+    ) -> Result<Self, PricingError> {
         let local = session.time_zone.to_local(period.start)?;
         Ok(Self {
             local_time: local.time,
             local_date: local.date,
             weekday: DayOfWeek::from_iso_number(local.iso_weekday).unwrap_or(DayOfWeek::Monday),
-            energy_so_far: session.energy_before(index),
-            duration_so_far_seconds: session.duration_before(index),
+            energy_so_far,
+            duration_so_far_seconds: period.start.unix_timestamp() - session.start.unix_timestamp(),
             current_lower: period.current_for_lower_bound(),
             current_upper: period.current_for_upper_bound(),
             power_lower: period.power_for_lower_bound(),
@@ -934,6 +958,7 @@ impl RestrictionContext {
         session: &PricedSession,
         index: usize,
         period: &PricedPeriod,
+        energy_so_far: Number,
     ) -> Result<Option<Self>, PricingError> {
         let Some(end) = session.period_end(index) else { return Ok(None) };
         let Some(last_instant) = DateTime::from_unix_timestamp(end.unix_timestamp() - 1).ok() else {
@@ -949,7 +974,7 @@ impl RestrictionContext {
             local_date: local.date,
             weekday: DayOfWeek::from_iso_number(local.iso_weekday).unwrap_or(DayOfWeek::Monday),
             // By the end of the period, everything it consumed has been consumed.
-            energy_so_far: session.energy_before(index) + period.energy_kwh,
+            energy_so_far,
             duration_so_far_seconds: last_instant.unix_timestamp() - session.start.unix_timestamp(),
             current_lower: period.current_for_lower_bound(),
             current_upper: period.current_for_upper_bound(),

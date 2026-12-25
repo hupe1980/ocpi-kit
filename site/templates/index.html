@@ -32,8 +32,8 @@
       <h3>Money is never a float</h3>
       <p>
         Every <code>number</code> is an exact decimal. No public field of any OCPI object is an
-        <code>f32</code> or <code>f64</code>, the pricing engine has none either, and a repository
-        check enforces it in CI.
+        <code>f32</code> or <code>f64</code>, the pricing engine has none either, and CI enforces
+        it. A partner's number cannot overflow your sums either.
       </p>
       <p class="card-note">
         A binary float cannot represent <code>0.10</code>, and cents decide real disputes.

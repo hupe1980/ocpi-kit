@@ -1,6 +1,6 @@
 +++
-title = "ocpi-kit — OCPI for Rust"
-description = "A Rust library for OCPI (Open Charge Point Interface) 2.3.0 edition 2, 2.2.1 and 2.1.1: exact wire models, async client, axum server, roaming hub, invoice reconciliation and an auditable tariff engine."
+title = "ocpi-kit — the OCPI library for Rust"
+description = "Rust library for OCPI 2.3.0, 2.2.1 and 2.1.1 (Open Charge Point Interface): exact wire models, async client, axum server, roaming hub and tariff engine."
 template = "index.html"
 
 [extra]
@@ -16,6 +16,7 @@ faq = [
   { q = "How do I build an OCPI roaming hub in Rust?", a = "Enable the `hub` feature. `Forwardable::from_request` turns an authenticated request into what `Forwarder` relays and refuses an `OCPI-from` the platform did not register, configuration modules and token A. `Forwarder` relays, broadcasts, open-routes and merges GET All, and translates between OCPI 2.2.1 and 2.3.0 in flight." },
   { q = "How do I test an OCPI integration without a partner?", a = "Enable `testkit`. `MockPeer` is a complete, conformant OCPI party (`ocpi serve-mock` runs it), `testkit::sample` has valid objects in 2.3.0, 2.2.1 and 2.1.1, and `Generator::new(seed)` produces as many different valid Locations, Sessions, CDRs, Tariffs and Tokens as a test needs, deterministically. `Generator::hostile` breaks one field of a valid object and tells you the answer a conforming party gives." },
   { q = "Does ocpi-kit log card numbers or tokens?", a = "No. A credentials token redacts itself, and the client shows a URL only up to its module endpoint in spans, log lines and errors, because a Tokens URL ends in the card uid." },
+  { q = "How do I trace an OCPI request through a hub?", a = "The client, the server and the hub emit `tracing` spans with the request and correlation IDs, the module, the parties and the outcome. The hub's `ocpi.relay` span connects the incoming `X-Request-ID` to the new one it sends." },
   { q = "How do I calculate what a charging session cost?", a = "The `tariffs` feature prices a CDR or Session against its Tariff and returns a `CostBreakdown`: which quantity was billed per dimension, what `step_size` did, and which element priced it, in exact decimals." },
 ]
 +++

@@ -182,9 +182,10 @@ pub enum OcpiError {
     ///
     /// `path` is the JSON path to the offending value, which is what turns a support ticket into
     /// a one-line fix.
-    #[error("cannot decode {path}: {message}")]
+    #[error("cannot decode {}: {message}", if path.is_empty() { "the message" } else { path })]
     Decode {
-        /// JSON path to the value that did not decode.
+        /// RFC 6901 pointer to the value that did not decode, `/evses/0/uid`; empty for the
+        /// whole document. `?name` for a query parameter.
         path: String,
         /// What went wrong there.
         message: String,
@@ -431,6 +432,16 @@ impl OcpiError {
     #[must_use]
     pub fn to_response<T>(&self) -> OcpiResponse<T> {
         OcpiResponse::error(self.status_code(), self.to_string())
+    }
+}
+
+impl From<crate::decode::Undecodable> for OcpiError {
+    fn from(error: crate::decode::Undecodable) -> Self {
+        if error.malformed {
+            Self::MalformedJson(error.message)
+        } else {
+            Self::Decode { path: error.pointer, message: error.message }
+        }
     }
 }
 

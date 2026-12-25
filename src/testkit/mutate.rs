@@ -219,6 +219,13 @@ impl Generator {
                     Value::from(i64::MIN),
                     Value::from(2_147_483_648_i64),
                     Value::from(1e300),
+                    // Beyond the 96 bits of a decimal and inside the 128 of an integer: where a
+                    // conversion that looks infallible is not. A float unless numbers are exact.
+                    serde_json::from_str("1000000000000000000000000000000").unwrap_or(Value::from(1e30)),
+                    serde_json::from_str("-1000000000000000000000000000000").unwrap_or(Value::from(-1e30)),
+                    // The most a decoded `Number` can be, which a sum or a product must survive.
+                    Value::from(100_000_000_000_000_i64),
+                    Value::from(-100_000_000_000_000_i64),
                 ]);
             }
             (K::Negated, Value::Number(n)) => {

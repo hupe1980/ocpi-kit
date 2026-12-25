@@ -26,6 +26,7 @@ modules and the Sender/Receiver distinction the rest of this guide assumes.
 * You reconcile an invoice against its CDRs → [Reconciling an invoice](@/docs/concepts/invoice-reconciliation.md)
 * Your partner needs something to integrate against → [Testkit](@/docs/layers/testkit.md)
 * A partner's implementation is misbehaving → [Conformance](@/docs/layers/conformance.md)
+* You want to find a request in the logs → [Telemetry](@/docs/reference/telemetry.md)
 * You just want a command line tool → [The CLI](@/docs/getting-started/cli.md)
 * You want to know whether to trust any of this → [How it is verified](@/docs/reference/verification.md)
 * You want to know why it is shaped like this → [Design decisions](@/docs/reference/decisions.md)

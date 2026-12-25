@@ -2,8 +2,10 @@
 //!
 //! [`OcpiRouter`](super::OcpiRouter) serves every version from one set of handlers written
 //! against the canonical [`v2_3_0`](crate::v2_3_0) model. This middleware sits in front of each
-//! version and does two things:
+//! version and does three things:
 //!
+//! * It **records the request**: one span with its ids, its parties and its outcome, and the same
+//!   ids on every answer, whoever wrote it.
 //! * It **refuses a platform that registered another version**. A body is read by the rules of
 //!   the path it arrives under, so a 2.2.1 platform calling a 2.3.0 endpoint would have its
 //!   document read in a version it did not negotiate. `versions`, the version details and
@@ -24,12 +26,14 @@ use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use http::StatusCode as HttpStatus;
+use tracing::Instrument as _;
+use tracing::field::Empty;
 
 use crate::convert::Lossy;
 use crate::convert::legacy::Parties;
-use crate::convert::wire::{ObjectKind, Payload, Uncarried};
+use crate::convert::wire::{BridgeError, ObjectKind, Payload, Uncarried};
 use crate::transport::headers::{AUTHORIZATION, header_str};
-use crate::transport::{CredentialsToken, OcpiError, RequestIds, StatusCode};
+use crate::transport::{CredentialsToken, OcpiError, RequestIds, RoutingHeaders, StatusCode};
 use crate::{InterfaceRole, ModuleId, VersionNumber};
 
 use super::auth::AuthenticatedPeer;
@@ -70,11 +74,57 @@ fn authenticate(state: &OcpiState, headers: &http::HeaderMap) -> Option<Authenti
     state.tokens().resolve(&token)
 }
 
-/// Checks the platform's registered version and translates between it and the canonical model.
-pub(crate) async fn edge(State(state): State<Arc<OcpiState>>, mut request: Request, next: Next) -> Response {
+/// Runs one request inside its span, under one pair of ids.
+///
+/// The fields are a fixed list, and none is a path: what follows the module in a Tokens URL is a
+/// card uid. Neither is a first segment that names no module, which is the caller's text.
+pub(crate) async fn record(
+    State(state): State<Arc<OcpiState>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    // Settled here, so the span, the handler and the answer agree on ids the caller left out.
+    let ids = RequestIds::from_headers_or_generate(request.headers());
+    ids.write_to(request.headers_mut());
+
     let peer = authenticate(&state, request.headers());
-    let path = request.uri().path().to_owned();
-    let endpoint = state.endpoint_of(&path);
+    let endpoint = state.endpoint_of(request.uri().path());
+    let module = endpoint.as_ref().map(|(module, ..)| module);
+    let mounted =
+        endpoint.as_ref().filter(|(module, interface, _)| state.mounted().contains(module, *interface));
+    let routing = RoutingHeaders::from_headers(request.headers());
+    let span = tracing::info_span!(
+        "ocpi.request",
+        otel.kind = "server",
+        http.request.method = %request.method(),
+        // `/versions` is read before a version is agreed on.
+        ocpi.version = (module != Some(&ModuleId::Versions)).then(|| display(state.version())),
+        ocpi.module = module.filter(|m| m.is_known() || mounted.is_some()).map(display),
+        ocpi.interface = mounted.map(|(_, interface, _)| display(interface)),
+        ocpi.peer = peer.as_ref().map(|p| p.peer_id.as_str()),
+        ocpi.request_id = ids.request_id.as_str(),
+        ocpi.correlation_id = ids.correlation_id.as_str(),
+        ocpi.from = routing.as_ref().map(|r| display(&r.from)),
+        ocpi.to = routing.as_ref().and_then(|r| r.to.as_ref()).map(display),
+        ocpi.status_code = Empty,
+        http.response.status_code = Empty,
+    );
+    if let Some(peer) = peer {
+        request.extensions_mut().insert(peer);
+    }
+    let mut response = next.run(request).instrument(span.clone()).await;
+    span.record("http.response.status_code", response.status().as_u16());
+    if let Some(status) = response.extensions().get::<StatusCode>() {
+        span.record("ocpi.status_code", status.get());
+    }
+    ids.write_to(response.headers_mut());
+    response
+}
+
+/// Checks the platform's registered version and translates between it and the canonical model.
+pub(crate) async fn edge(State(state): State<Arc<OcpiState>>, request: Request, next: Next) -> Response {
+    let peer = request.extensions().get::<AuthenticatedPeer>().cloned();
+    let endpoint = state.endpoint_of(request.uri().path());
     if let (Some(peer), Some((module, ..))) = (&peer, &endpoint)
         && *module != ModuleId::Credentials
         && peer.role.may_access(module)
@@ -89,7 +139,7 @@ pub(crate) async fn edge(State(state): State<Arc<OcpiState>>, mut request: Reque
                 state.version(),
             )),
         };
-        return refuse(error, request.headers());
+        return OcpiErrorResponse::new(error).into_response();
     }
     let theirs = state.version().clone();
     let crossing = Crossing {
@@ -100,9 +150,6 @@ pub(crate) async fn edge(State(state): State<Arc<OcpiState>>, mut request: Reque
         theirs,
     };
     let authenticated = peer.is_some();
-    if let Some(peer) = peer {
-        request.extensions_mut().insert(peer);
-    }
     // The canonical version has nothing to translate, and so has a request that is about to be
     // answered 401. `/versions` and the version details are not endpoints of a module.
     let Some((module, interface, below)) = endpoint.filter(|_| crossing.theirs != crate::CANONICAL_VERSION)
@@ -112,28 +159,21 @@ pub(crate) async fn edge(State(state): State<Arc<OcpiState>>, mut request: Reque
     if !state.advertises(&module, interface) {
         // Mounted for the other versions; this one does not list it.
         let unlisted = OcpiError::NotFound(format!("OCPI {} has no such endpoint here", crossing.theirs));
-        return refuse(unlisted, request.headers());
+        return OcpiErrorResponse::new(unlisted).into_response();
     }
     if !authenticated {
         return next.run(request).await;
     }
 
-    let headers = request.headers().clone();
     let request = match rewrite_request(request, &crossing, &module, interface, &below).await {
         Ok(request) => request,
-        Err(error) => return refuse(error, &headers),
+        Err(error) => return OcpiErrorResponse::new(error).into_response(),
     };
     let response = next.run(request).await;
     match rewrite_response(response, &crossing, &module, interface, &below).await {
         Ok(response) => response,
-        Err(error) => refuse(error, &headers),
+        Err(error) => OcpiErrorResponse::new(error).into_response(),
     }
-}
-
-/// An error answered here, with the ids of the request like every other response.
-fn refuse(error: OcpiError, request: &http::HeaderMap) -> Response {
-    let ids = RequestIds::from_headers_or_generate(request);
-    OcpiErrorResponse::new(error).with_ids(ids).into_response()
 }
 
 async fn rewrite_request(
@@ -160,7 +200,13 @@ async fn rewrite_request(
     let converted = kind
         .carry_request(is_patch, theirs, &crate::CANONICAL_VERSION, value, crossing.parties.as_ref())
         .map_err(|error| match error {
-            Uncarried::Sender(e) => OcpiError::Decode { path: "/".to_owned(), message: e.to_string() },
+            Uncarried::Sender(BridgeError::Decode { version, kind, pointer, message }) => OcpiError::Decode {
+                path: pointer,
+                message: format!("not a valid OCPI {version} {kind}: {message}"),
+            },
+            Uncarried::Sender(e) => {
+                OcpiError::Decode { path: e.pointer().unwrap_or_default(), message: e.to_string() }
+            }
             Uncarried::Crossing(e) => OcpiError::Unsupported(e.to_string()),
         })?;
     let bytes = serde_json::to_vec(&converted.value).map_err(|e| OcpiError::MalformedJson(e.to_string()))?;

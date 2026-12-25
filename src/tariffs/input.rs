@@ -162,20 +162,6 @@ impl PricedSession {
         self.periods.iter().map(|p| p.reservation_hours).sum()
     }
 
-    /// The energy charged before `index`, for a `min_kwh`/`max_kwh` restriction.
-    #[must_use]
-    pub fn energy_before(&self, index: usize) -> Number {
-        self.periods.iter().take(index).map(|p| p.energy_kwh).sum()
-    }
-
-    /// The session duration up to the start of period `index`, in seconds.
-    ///
-    /// > *`min_duration`: Minimum duration in seconds the Charging Session MUST last.*
-    #[must_use]
-    pub fn duration_before(&self, index: usize) -> i64 {
-        self.periods.get(index).map_or(0, |p| p.start.unix_timestamp() - self.start.unix_timestamp())
-    }
-
     /// The start of the first period that does not begin after the one before it, if any.
     ///
     /// The engine reads the periods as a timeline: a period's duration is the gap to the next

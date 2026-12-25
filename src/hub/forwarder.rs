@@ -1,6 +1,7 @@
 //! Forwarding one request through the hub, and fanning one out.
 
 use http::Method;
+use tracing::Instrument as _;
 
 use crate::client::Transport;
 use crate::convert::wire::{ObjectKind, Payload, Uncarried, bridgeable_without_parties as bridgeable};
@@ -296,6 +297,30 @@ impl<'a> Forwarder<'a> {
     ///
     /// Spec: 2.3.0 §transport_and_format_unique_messageg_ids, §status_codes_4xxx_hub_errors
     pub async fn relay(&self, request: &Forwardable, to: &PartyRef, routing: RoutingHeaders) -> Relayed {
+        // The outgoing request's span, with its new request id, is a child of this one: together
+        // they say which incoming request it belongs to.
+        let span = tracing::info_span!(
+            "ocpi.relay",
+            http.request.method = %request.method,
+            ocpi.version = %request.version,
+            ocpi.module = %request.module,
+            ocpi.interface = %request.interface,
+            ocpi.request_id = request.ids.request_id.as_str(),
+            ocpi.correlation_id = request.ids.correlation_id.as_str(),
+            ocpi.from = %request.routing.from,
+            ocpi.to = %to,
+            ocpi.status_code = tracing::field::Empty,
+        );
+        let relayed = self.send(request, to, routing).instrument(span.clone()).await;
+        let status = match &relayed.outcome {
+            Ok(response) => response.status_code,
+            Err(error) => error.status_code(),
+        };
+        span.record("ocpi.status_code", status.get());
+        relayed
+    }
+
+    async fn send(&self, request: &Forwardable, to: &PartyRef, routing: RoutingHeaders) -> Relayed {
         let target = self.table.with_platform(to, |platform| {
             platform.peer.endpoint_url(&request.module, request.interface).cloned().map(|base| {
                 (

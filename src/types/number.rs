@@ -34,8 +34,15 @@ use super::validate::{Validate, Validator, ViolationCode};
 ///   [`Number::json_round_trips`] and [`ViolationCode::Imprecise`] say so, never silently.
 ///
 /// Both modes normalise (`0.2500` is `0.25`) and produce the same JSON for every value a float
-/// can carry. Past 28 significant digits a literal is rounded; past the [`Decimal`] range it is
-/// refused. A quoted number (`"0.25"`) is accepted and written back unquoted.
+/// can carry. Past 28 significant digits a literal is rounded. A quoted number (`"0.25"`) is
+/// accepted and written back unquoted.
+///
+/// # The range
+///
+/// A number beyond ±[`Number::MAX`] is refused when it is decoded or parsed. So the numbers of a
+/// partner's documents can be added up, however many there are, and any two of them multiplied,
+/// without the overflow on which [`Decimal`]'s operators panic. A product of three needs
+/// [`checked_mul`](Self::checked_mul), and so does arithmetic on values you computed.
 ///
 /// ```
 /// use ocpi_kit::types::Number;
@@ -55,6 +62,18 @@ impl Number {
     pub const ZERO: Self = Self(Decimal::ZERO);
     /// One.
     pub const ONE: Self = Self(Decimal::ONE);
+    /// The largest magnitude a decoded number may have: 10^14, a hundred trillion.
+    ///
+    /// OCPI sets no limit (*"a sufficiently large amount of digits"*). See
+    /// [the range](Self#the-range) for what this one buys.
+    ///
+    /// ```
+    /// use ocpi_kit::types::Number;
+    ///
+    /// assert_eq!(Number::MAX.to_string(), "100000000000000");
+    /// assert!(serde_json::from_str::<Number>("100000000000001").is_err());
+    /// ```
+    pub const MAX: Self = Self(Decimal::from_parts(0x107A_4000, 0x5AF3, 0, false, 0));
 
     /// Wraps a [`Decimal`].
     #[must_use]
@@ -129,10 +148,9 @@ impl Number {
     /// Addition that returns `None` instead of panicking on overflow.
     ///
     /// The arithmetic operators on this type are the ones from [`Decimal`], and those **panic**
-    /// on overflow and on division by zero. That is the right default for a computation over
-    /// values a program produced itself, and the wrong one for values that arrived in a peer's
-    /// CDR: a `price` of 10^27 is not a tariff, but it is a number a peer can send, and the panic
-    /// it causes lands in whatever task was pricing at the time.
+    /// on overflow and on division by zero. Sums and single products of decoded numbers cannot
+    /// overflow ([the range](Self#the-range)); anything beyond that belongs in the `checked_*`
+    /// methods, because the values came from a peer and the panic lands in your task.
     #[must_use]
     pub fn checked_add(self, rhs: Self) -> Option<Self> {
         self.0.checked_add(rhs.0).map(Self)
@@ -288,22 +306,32 @@ fn exact_json_active() -> bool {
 ///
 /// Plain literals keep every digit up to the 28 a [`Decimal`] holds and are rounded beyond that —
 /// never refused, so exact mode accepts everything float mode does. Exponent literals are scaled
-/// exactly. A magnitude outside the decimal range is refused, quoting at most 40 characters of
-/// the literal so a hostile peer cannot fill a log line.
+/// exactly. A magnitude beyond [`Number::MAX`] is refused.
 ///
 /// The result is normalised (`5.00` is `5`), which is what the float path produces too: a value
 /// decodes to the same `Number`, displayed the same way, whichever mode the build is in.
-fn parse_literal(literal: &str) -> Result<Decimal, InvalidNumber> {
+fn parse_literal(literal: &str) -> Result<Number, InvalidNumber> {
     let parsed = if literal.contains(['e', 'E']) {
         Decimal::from_scientific(literal)
     } else {
         Decimal::from_str_exact(literal).or_else(|_| Decimal::from_str(literal))
     };
-    parsed.map(|d| d.normalize()).map_err(|e| {
-        let shown: String = literal.chars().take(40).collect();
-        let ellipsis = if literal.chars().count() > 40 { "…" } else { "" };
-        InvalidNumber(format!("{shown:?}{ellipsis}: {e}"))
-    })
+    parsed.map_err(|e| refused(literal, e)).and_then(|d| in_range(d.normalize()))
+}
+
+/// The one door into [`Number`] for a value this program did not compute.
+fn in_range(value: Decimal) -> Result<Number, InvalidNumber> {
+    if value.abs() > Number::MAX.0 {
+        return Err(refused(&value.to_string(), format_args!("beyond ±{}", Number::MAX)));
+    }
+    Ok(Number(value))
+}
+
+/// Quotes at most 40 characters, so a hostile peer cannot fill a log line.
+fn refused(literal: &str, reason: impl fmt::Display) -> InvalidNumber {
+    let shown: String = literal.chars().take(40).collect();
+    let ellipsis = if shown.len() < literal.len() { "…" } else { "" };
+    InvalidNumber(format!("{shown:?}{ellipsis}: {reason}"))
 }
 
 /// Why a decimal could not be parsed.
@@ -320,7 +348,7 @@ impl std::error::Error for InvalidNumber {}
 impl FromStr for Number {
     type Err = InvalidNumber;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Decimal::from_str_exact(s).map(Self).map_err(|e| InvalidNumber(format!("{s:?}: {e}")))
+        Decimal::from_str_exact(s).map_err(|e| refused(s, e)).and_then(in_range)
     }
 }
 
@@ -362,25 +390,28 @@ impl<'de> Deserialize<'de> for Number {
                 f.write_str("a JSON number")
             }
             fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Number, E> {
-                Ok(Number(Decimal::from(v)))
+                in_range(Decimal::from(v)).map_err(E::custom)
             }
             fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Number, E> {
-                Ok(Number(Decimal::from(v)))
+                in_range(Decimal::from(v)).map_err(E::custom)
             }
             fn visit_i128<E: serde::de::Error>(self, v: i128) -> Result<Number, E> {
-                Ok(Number(Decimal::from(v)))
+                // `Decimal::from` panics past 96 bits, and `Decimal::try_from` is std's blanket
+                // over it. serde_json's exact mode gets here from any `Value`.
+                parse_literal(&v.to_string()).map_err(E::custom)
             }
             fn visit_u128<E: serde::de::Error>(self, v: u128) -> Result<Number, E> {
-                Ok(Number(Decimal::from(v)))
+                parse_literal(&v.to_string()).map_err(E::custom)
             }
             fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Number, E> {
                 decimal_from_f64(v)
-                    .map(Number)
-                    .ok_or_else(|| E::custom(format!("{v} is not representable as an OCPI number")))
+                    .ok_or_else(|| refused(&v.to_string(), format_args!("beyond ±{}", Number::MAX)))
+                    .and_then(in_range)
+                    .map_err(E::custom)
             }
             fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Number, E> {
                 // Tolerated: some peers quote their numbers. Parsed exactly, emitted unquoted.
-                parse_literal(v).map(Number).map_err(E::custom)
+                parse_literal(v).map_err(E::custom)
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Number, A::Error> {
                 use serde::de::{Error as _, Unexpected};
@@ -393,7 +424,7 @@ impl<'de> Deserialize<'de> for Number {
                     return Err(A::Error::invalid_type(Unexpected::Map, &self));
                 }
                 let literal: std::borrow::Cow<'de, str> = map.next_value()?;
-                parse_literal(&literal).map(Number).map_err(A::Error::custom)
+                parse_literal(&literal).map_err(A::Error::custom)
             }
         }
         deserializer.deserialize_any(V)
@@ -504,8 +535,8 @@ mod tests {
     fn exponent_literals_and_quoted_numbers_are_exact() {
         let parsed: Number = serde_json::from_str("\"2.5E2\"").unwrap();
         assert_eq!(parsed, n("250"));
-        assert_eq!(parse_literal("1e-3").unwrap(), Decimal::new(1, 3));
-        assert_eq!(parse_literal("-0").unwrap(), Decimal::ZERO);
+        assert_eq!(parse_literal("1e-3").unwrap().get(), Decimal::new(1, 3));
+        assert_eq!(parse_literal("-0").unwrap(), Number::ZERO);
     }
 
     #[test]
@@ -522,6 +553,50 @@ mod tests {
             };
             assert!(error.chars().count() < 120, "{error}");
         }
+    }
+
+    #[test]
+    fn the_range_is_the_same_from_text_a_value_a_string_and_every_integer_width() {
+        use serde::de::{IntoDeserializer, value::Error};
+        assert_eq!(Number::MAX.get(), Decimal::from(100_000_000_000_000_i64));
+        // One past the range, `i64::MAX`, one past `Decimal::MAX`, 10^30, and both ends of 128 bits.
+        for text in [
+            "100000000000001",
+            "9223372036854775807",
+            "79228162514264337593543950336",
+            "1000000000000000000000000000000",
+            "340282366920938463463374607431768211455",
+            "170141183460469231731687303715884105728",
+            "1e300",
+        ] {
+            for text in [text.to_owned(), format!("-{text}")] {
+                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let from_text = serde_json::from_str::<Number>(&text).unwrap_err().to_string();
+                let from_value = serde_json::from_value::<Number>(value).unwrap_err().to_string();
+                let quoted = serde_json::from_str::<Number>(&format!("\"{text}\"")).unwrap_err().to_string();
+                for error in [from_text, from_value, quoted] {
+                    assert!(error.contains("invalid OCPI number") && error.len() < 160, "{text}: {error}");
+                }
+                assert!(text.parse::<Number>().is_err(), "{text}");
+            }
+        }
+        for text in ["100000000000000", "-100000000000000"] {
+            assert_eq!(serde_json::from_str::<Number>(text).unwrap().abs(), Number::MAX);
+        }
+        let of_unsigned = |v: u128| Number::deserialize(IntoDeserializer::<Error>::into_deserializer(v));
+        let of_signed = |v: i128| Number::deserialize(IntoDeserializer::<Error>::into_deserializer(v));
+        assert_eq!(of_unsigned(100_000_000_000_000).unwrap(), Number::MAX);
+        assert_eq!(of_signed(-100_000_000_000_000).unwrap(), -Number::MAX);
+        assert!(of_unsigned(u128::MAX).is_err() && of_signed(i128::MIN).is_err());
+    }
+
+    #[test]
+    fn decoded_numbers_add_up_and_multiply_without_overflow() {
+        assert!(Number::MAX.checked_mul(Number::MAX).is_some());
+        // More numbers than a body of any accepted size holds.
+        assert!(Number::MAX.checked_mul(Number::from(100_000_000_000_000_u64)).is_some());
+        let next = Number::new(Number::MAX.get() * Decimal::TEN);
+        assert!(next.checked_mul(next).is_none(), "ten times the range would lose the product");
     }
 
     #[test]

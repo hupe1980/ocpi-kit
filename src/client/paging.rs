@@ -216,11 +216,8 @@ impl<'a, T: DeserializeOwned> PageStream<'a, T> {
         let converted = self
             .peer
             .inbound(kind, serde_json::Value::Array(page.items))
-            .map_err(|e| OcpiError::Decode { path: "/".to_owned(), message: e.to_string() })?;
-        let items = serde_path_to_error::deserialize(converted.value).map_err(|e| OcpiError::Decode {
-            path: e.path().to_string(),
-            message: e.into_inner().to_string(),
-        })?;
+            .map_err(|e| super::modules::bridge_error(e, kind))?;
+        let items = crate::decode::from_value(&converted.value)?;
         Ok(crate::transport::Page { items, meta: page.meta })
     }
 }

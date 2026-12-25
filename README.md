@@ -23,7 +23,8 @@ cargo add ocpi-kit
 **Money is never a float.** Every `number` in every object is an exact decimal
 (`rust_decimal::Decimal` behind `types::Number`). No public field of any OCPI object in this crate
 is an `f32` or `f64`, the pricing engine has none either, and `cargo run -p xtask -- no-floats`
-enforces that in CI. A binary float cannot represent `0.10`, and cents decide real disputes.
+enforces that in CI. A binary float cannot represent `0.10`, and cents decide real disputes. A number
+off the wire is at most 10¹⁴, so a partner cannot make your sums overflow.
 
 **Nothing a peer sent is thrown away.** Undocumented JSON fields land in a `types::Extensions` map
 and are written back verbatim. An enum value this crate has never heard of keeps its text in a
@@ -153,7 +154,9 @@ router handles the rest:
   is not one of its own roles gets a 404, and your handler is never called.
 * **Roles, not just parties.** `context.requester_holds(Role::Cpo)` answers from the handshake, for
   a module you serve to one role only.
-* **`X-Request-ID` / `X-Correlation-ID`**, echoed and generated.
+* **`X-Request-ID` / `X-Correlation-ID`**, echoed and generated, and one `tracing` span per request
+  ([telemetry](https://hupe1980.github.io/ocpi-kit/docs/reference/telemetry/)).
+* **Refusals that name the field.** A body that does not decode is `2001` with the JSON Pointer.
 * **`/versions` and version details generated from exactly what was mounted**, so discovery cannot
   disagree with reality.
 * **The PATCH rule.** A patch without `last_updated` never reaches a handler.
@@ -181,7 +184,7 @@ let relayed = forwarder.relay(&request, &to, request.routing.clone()).await;   /
 `Forwardable::scenario()` tells Direct, Broadcast Push, Open Routing and GET All apart from the
 headers and method, and **refuses the combinations that are none of them**: a `GET` addressed to
 the hub is never broadcast. Forwarded requests get a new `X-Request-ID` and keep the
-`X-Correlation-ID`; `last_updated` is never touched. Fan-out is concurrent and bounded. A crossing
+`X-Correlation-ID`, and a span connects the two; `last_updated` is never touched. Fan-out is concurrent and bounded. A crossing
 a hub cannot translate (anything involving 2.1.1) is refused unless you opt into
 `Unbridgeable::RelayVerbatim`.
 

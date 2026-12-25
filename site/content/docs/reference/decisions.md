@@ -128,9 +128,10 @@ dimension, and the one that does not bill a driver at a rate the CPO never publi
 0.58333…33 hours and `× 3600` is 2099.999…, which a bare ceiling bills as 36. A microsecond is not
 a unit anybody meters.
 
-**Input the arithmetic cannot hold is refused, not priced.** `rust_decimal` panics on overflow,
-and every quantity and price comes off a peer's document, so `PricingError::OutOfRange` names the
-value instead of taking down the run.
+**Numbers are bounded where they are read.** `rust_decimal` panics on overflow, and an application adds
+up a partner's numbers in places this crate never sees. So the decoder refuses anything beyond
+10<sup>14</sup> instead of every sum having to be checked. Pricing has tighter limits, because it
+multiplies three factors, and `PricingError::OutOfRange` names the value.
 
 **A Tariff linter is a separate question from validation.** `validate()` answers conformance;
 `lint()` answers whether the Tariff says what its author meant. Both are needed, and merging them

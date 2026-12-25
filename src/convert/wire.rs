@@ -31,6 +31,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::decode::{self, Undecodable};
 use crate::{InterfaceRole, ModuleId, VersionNumber};
 
 use super::legacy::{self, Parties, PatchField};
@@ -59,12 +60,14 @@ pub enum BridgeError {
         to: VersionNumber,
     },
     /// The document is not the object the endpoint is supposed to carry.
-    #[error("the document is not a valid OCPI {version} {kind}: {message}")]
+    #[error("the document is not a valid OCPI {version} {kind}: {pointer}{}{message}", if pointer.is_empty() { "" } else { ": " })]
     Decode {
         /// The version the document claimed to be written in.
         version: VersionNumber,
         /// The object it was expected to be.
         kind: ObjectKind,
+        /// RFC 6901 pointer to the value that did not decode; empty for the whole document.
+        pointer: String,
         /// What `serde` said.
         message: String,
     },
@@ -98,6 +101,18 @@ pub enum BridgeError {
         /// What that version calls it, when it has it under another name.
         known_as: Option<&'static str>,
     },
+}
+
+impl BridgeError {
+    /// RFC 6901 pointer to the value that stopped the crossing, when one value did.
+    #[must_use]
+    pub fn pointer(&self) -> Option<String> {
+        match self {
+            Self::Decode { pointer, .. } | Self::Refused { pointer, .. } => Some(pointer.clone()),
+            Self::UnknownField { field, .. } => Some(format!("/{field}")),
+            Self::Unsupported { .. } | Self::PartiesRequired { .. } => None,
+        }
+    }
 }
 
 fn renamed(name: Option<&str>) -> String {
@@ -250,11 +265,7 @@ where
     O: DeserializeOwned + Upgrade<N>,
     N: Serialize,
 {
-    let old: O = serde_json::from_value(value).map_err(|e| BridgeError::Decode {
-        version: VersionNumber::V2_2_1,
-        kind,
-        message: e.to_string(),
-    })?;
+    let old: O = decode::from_value(&value).map_err(|e| undecodable(VersionNumber::V2_2_1, kind, e))?;
     Ok(reserialise(kind, VersionNumber::V2_3_0, old.upgrade()))
 }
 
@@ -263,12 +274,12 @@ where
     N: DeserializeOwned + Downgrade<O>,
     O: Serialize,
 {
-    let new: N = serde_json::from_value(value).map_err(|e| BridgeError::Decode {
-        version: VersionNumber::V2_3_0,
-        kind,
-        message: e.to_string(),
-    })?;
+    let new: N = decode::from_value(&value).map_err(|e| undecodable(VersionNumber::V2_3_0, kind, e))?;
     Ok(reserialise(kind, VersionNumber::V2_2_1, new.downgrade()))
+}
+
+fn undecodable(version: VersionNumber, kind: ObjectKind, error: Undecodable) -> BridgeError {
+    BridgeError::Decode { version, kind, pointer: error.pointer, message: error.message }
 }
 
 fn reserialise<T: Serialize>(
@@ -361,11 +372,7 @@ impl ObjectKind {
         if source < target {
             if source == 0 {
                 let parties = legacy()?;
-                self.check_legacy(&value).map_err(|message| BridgeError::Decode {
-                    version: VersionNumber::V2_1_1,
-                    kind: self,
-                    message,
-                })?;
+                self.check_legacy(&value).map_err(|e| undecodable(VersionNumber::V2_1_1, self, e))?;
                 value = step(legacy::up(self, value, parties)?);
             }
             if target == 2 {
@@ -379,10 +386,10 @@ impl ObjectKind {
                 value = step(legacy::down(self, value, legacy()?)?);
                 // What leaves must be an object a 2.1.1 party can decode; a value 2.1.1 does not
                 // define (a newer connector standard) is kept, and reported.
-                let unknown = self.check_legacy(&value).map_err(|reason| BridgeError::Refused {
+                let unknown = self.check_legacy(&value).map_err(|e| BridgeError::Refused {
                     kind: self,
-                    pointer: String::new(),
-                    reason,
+                    pointer: e.pointer,
+                    reason: e.message,
                 })?;
                 for loss in unknown {
                     lossy.record(loss.pointer, loss.reason);
@@ -394,11 +401,11 @@ impl ObjectKind {
 
     /// Whether `value` decodes as the OCPI 2.1.1 form of this object.
     #[cfg(feature = "v2_1_1")]
-    fn check_legacy(self, value: &Value) -> Result<Vec<Loss>, String> {
+    fn check_legacy(self, value: &Value) -> Result<Vec<Loss>, Undecodable> {
         use crate::types::Validate;
         use crate::v2_1_1 as legacy;
-        fn read<'a, T: serde::Deserialize<'a> + Validate>(value: &'a Value) -> Result<Vec<Loss>, String> {
-            let object = T::deserialize(value).map_err(|e| e.to_string())?;
+        fn read<T: DeserializeOwned + Validate>(value: &Value) -> Result<Vec<Loss>, Undecodable> {
+            let object: T = decode::from_value(value)?;
             let violations = object.validate().err();
             Ok(violations
                 .iter()
@@ -423,13 +430,17 @@ impl ObjectKind {
             Self::StartSession => read::<legacy::commands::StartSession>(value),
             Self::ReserveNow => read::<legacy::commands::ReserveNow>(value),
             Self::CommandResponse | Self::CommandResult => read::<legacy::commands::CommandResponse>(value),
-            Self::ClientInfo => Err("OCPI 2.1.1 has no Hub Client Info module".to_owned()),
+            Self::ClientInfo => Err(Undecodable {
+                pointer: String::new(),
+                message: "OCPI 2.1.1 has no Hub Client Info module".to_owned(),
+                malformed: false,
+            }),
         }
     }
 
     #[cfg(not(feature = "v2_1_1"))]
     #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
-    fn check_legacy(self, _: &Value) -> Result<Vec<Loss>, String> {
+    fn check_legacy(self, _: &Value) -> Result<Vec<Loss>, Undecodable> {
         Ok(Vec::new())
     }
 
@@ -519,10 +530,11 @@ impl ObjectKind {
                         down::<crate::v2_3_0::types::Price, crate::v2_2_1::types::Price>(self, value)
                     };
                     let price = price.map_err(|error| match error {
-                        BridgeError::Decode { kind, message, .. } => BridgeError::Decode {
+                        BridgeError::Decode { kind, pointer, message, .. } => BridgeError::Decode {
                             version: from.clone(),
                             kind,
-                            message: format!("/total_cost: {message}"),
+                            pointer: format!("/total_cost{pointer}"),
+                            message,
                         },
                         other => other,
                     })?;

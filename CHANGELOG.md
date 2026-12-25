@@ -6,6 +6,45 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.13.0] — 2026-12-25
+
+A partner's number cannot stop the process, and a request can be followed across a hub.
+
+### Changed (breaking)
+
+- **A number read from JSON or text is at most 10^14 in magnitude** (`Number::MAX`), so sums and products of
+  a partner's numbers do not overflow. Anything beyond is a decode error. `Number::new` is not limited.
+- `OcpiError::Decode::path` is an RFC 6901 pointer (`/evses/0/uid`, was `evses[0].uid`), empty when the
+  message as a whole is the problem.
+- `BridgeError::Decode` has a `pointer`.
+- `PricingEngine` refuses a quantity or price above 10^9, a VAT above 10 000 % and a price limit above 10^12.
+- `PricedSession::energy_before` and `duration_before` are gone.
+- `Generator::mutate` draws other mutations for the same seed: numbers beyond the range are among them.
+- An unknown path or a wrong method below a served version is answered in the OCPI envelope, with the
+  request's ids. The HTTP status is still `404` or `405`.
+
+### Fixed
+
+- **A whole number beyond the decimal range panicked with `exact-json`**, for example a `PATCH` with
+  `"kwh": 1000000000000000000000000000000`. The partner is answered `2001`, naming `/kwh`.
+- **Large numbers that did decode could panic a sum** in the energy-mix check, in pricing and in the
+  2.1.1 translation.
+- A request without `X-Request-ID` or `X-Correlation-ID` got a different generated pair in the handler and in
+  the answer.
+- A refused body named no field when the partner was on another version than 2.3.0.
+
+### Added
+
+- **The server opens a `tracing` span per request**, and `Forwarder` one per relay that connects the incoming
+  `X-Request-ID` to the outgoing one. The fields are in the
+  [telemetry reference](https://hupe1980.github.io/ocpi-kit/docs/reference/telemetry/).
+- `Number::MAX`, `BridgeError::pointer()`.
+
+### Performance
+
+- Pricing is linear in the number of Charging Periods: 1920 of them take 0.5 ms, was 16 ms.
+- The client and the server decode a page of 200 Locations twice as fast.
+
 ## [0.12.2] — 2026-12-25
 
 A `PATCH` crosses a hub, and a refused one says who has to act.
@@ -706,7 +745,8 @@ extract the specification's own examples into the round-trip suite.
 
 Name reservation. No functionality.
 
-[Unreleased]: https://github.com/hupe1980/ocpi-kit/compare/v0.12.2...HEAD
+[Unreleased]: https://github.com/hupe1980/ocpi-kit/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.12.2...v0.13.0
 [0.12.2]: https://github.com/hupe1980/ocpi-kit/compare/v0.12.1...v0.12.2
 [0.12.1]: https://github.com/hupe1980/ocpi-kit/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.11.0...v0.12.0

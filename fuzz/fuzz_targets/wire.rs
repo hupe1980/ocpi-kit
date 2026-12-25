@@ -20,30 +20,37 @@ use serde::de::DeserializeOwned;
 
 include!("../objects.rs");
 
+/// The object as a request body and as a `Value`, which the version bridge and a patch read it
+/// from: `serde_json` presents numbers differently in the two.
+fn read<T: DeserializeOwned>(text: &str) -> impl Iterator<Item = T> {
+    let value = serde_json::from_str::<serde_json::Value>(text).and_then(serde_json::from_value);
+    serde_json::from_str(text).into_iter().chain(value)
+}
+
 fn full<T: DeserializeOwned + Validate + Serialize>(text: &str) {
-    if let Ok(value) = serde_json::from_str::<T>(text) {
-        let _ = value.validate();
-        let _ = serde_json::to_string(&value);
+    for object in read::<T>(text) {
+        let _ = object.validate();
+        let _ = serde_json::to_string(&object);
     }
 }
 
 #[allow(dead_code)]
 fn validated<T: DeserializeOwned + Validate>(text: &str) {
-    if let Ok(value) = serde_json::from_str::<T>(text) {
-        let _ = value.validate();
+    for object in read::<T>(text) {
+        let _ = object.validate();
     }
 }
 
 #[allow(dead_code)]
 fn encoded<T: DeserializeOwned + Serialize>(text: &str) {
-    if let Ok(value) = serde_json::from_str::<T>(text) {
-        let _ = serde_json::to_string(&value);
+    for object in read::<T>(text) {
+        let _ = serde_json::to_string(&object);
     }
 }
 
 #[allow(dead_code)]
 fn decoded<T: DeserializeOwned>(text: &str) {
-    let _ = serde_json::from_str::<T>(text);
+    let _ = read::<T>(text).count();
 }
 
 macro_rules! table {

@@ -286,12 +286,15 @@ async fn a_refused_patch_says_whose_fault_it_is_and_carries_the_ids() {
     let session = sample::session("S-1").unwrap();
     msp.peer.sessions.put(session.clone());
     let base = msp.root.join("2.1.1/receiver");
+    // Read from text: `json!` cannot write a number this long when the build is in float mode.
+    let past_decimal: Value = serde_json::from_str(r#"{"kwh": 1000000000000000000000000000000}"#).unwrap();
     // What 2.1.1 does not define, or a value that is none, is the sender's to correct. A field
     // 2.1.1 does define and that cannot cross alone is not.
     for (path, patch, code, says) in [
         ("sessions/NL/TNM/S-1", json!({"end_date_time": "2024-01-15T11:00:00Z"}), 2001, "`end_datetime`"),
         ("sessions/NL/TNM/S-1", json!({"cdr_token": {}}), 2001, "no `cdr_token`"),
         ("sessions/NL/TNM/S-1", json!({"total_cost": "abc"}), 2001, "/total_cost"),
+        ("sessions/NL/TNM/S-1", past_decimal, 2001, "/kwh"),
         ("locations/NL/TNM/LOC1", json!({"help_phone": "+31"}), 2001, "no `help_phone`"),
         ("locations/NL/TNM/LOC1", json!({"type": "OTHER"}), 3000, "PUT instead"),
     ] {
@@ -314,6 +317,35 @@ async fn a_refused_patch_says_whose_fault_it_is_and_carries_the_ids() {
     }
     assert_eq!(msp.peer.sessions.get("S-1"), Some(session), "nothing was applied");
     assert!(msp.accounts.lock().expect("not poisoned").is_empty(), "no handler ran");
+}
+
+#[tokio::test]
+async fn a_refusal_names_the_same_value_whichever_version_it_came_in() {
+    let token = |uid: Value| {
+        json!({"uid": uid, "type": "RFID", "auth_id": "A1", "contract_id": "A1", "issuer": "TNM",
+               "country_code": "NL", "party_id": "TNM", "valid": true, "whitelist": "ALLOWED",
+               "energy_contract": {"supplier_name": 7}, "last_updated": "2024-01-15T10:00:00Z"})
+    };
+    for (versions, path, pointer) in [
+        ([V2_3_0], "2.3.0/receiver/tokens/NL/TNM/T1", "/energy_contract/supplier_name"),
+        ([VersionNumber::V2_2_1], "2.2.1/receiver/tokens/NL/TNM/T1", "/energy_contract/supplier_name"),
+    ] {
+        let cpo = start(Role::Cpo, &versions).await;
+        let url = cpo.root.join(path);
+        // From 2.2 on the token travels Base64-encoded.
+        let header = "dGVzdC10b2tlbi1j";
+        let (_, answer) = legacy(reqwest::Method::PUT, &url, header, Some(&token(json!("T1")))).await;
+        assert_eq!(answer["status_code"], 2001, "{path}: {answer}");
+        let message = answer["status_message"].as_str().expect("a message");
+        assert!(message.contains(&format!("cannot decode {pointer}: ")), "{path}: {message}");
+    }
+    let cpo = start(Role::Cpo, &[V2_1_1]).await;
+    let url = cpo.root.join("2.1.1/receiver/tokens/NL/TNM/T1");
+    let mut token = token(json!(7));
+    token.as_object_mut().expect("an object").remove("energy_contract");
+    let (_, answer) = legacy(reqwest::Method::PUT, &url, "test-token-c", Some(&token)).await;
+    let message = answer["status_message"].as_str().expect("a message");
+    assert!(message.contains("cannot decode /uid: not a valid OCPI 2.1.1 Token"), "{message}");
 }
 
 // ---------------------------------------------------------------------------------------------

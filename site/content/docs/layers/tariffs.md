@@ -142,6 +142,17 @@ included. Where a `min_price.after_taxes` demands tax that no rate accounts for,
 `Quantisation` is a pluggable stage: `StepSize` for OCPI 2.x, off for 3.0-style full-precision
 metering.
 
+## Limits
+
+A CDR is priced in one pass, so time grows linearly with its Charging Periods. A document that exceeds one
+of these limits is refused with `PricingError::OutOfRange`, which names the value:
+
+| Value | At most |
+|---|---|
+| a quantity, a price | 10<sup>9</sup> |
+| a VAT percentage | 10 000 |
+| `min_price`, `max_price` | 10<sup>12</sup> |
+
 ## Restrictions in local time
 
 `TariffRestrictions` evaluate `start_time`/`end_time` and `day_of_week` in the **Location's local

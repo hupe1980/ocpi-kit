@@ -203,6 +203,23 @@ fn pricing(c: &mut Criterion) {
     group.bench_function("one_session", |b| {
         b.iter(|| PricingEngine::new().price(black_box(&session), black_box(&tariffs)).unwrap());
     });
+
+    // A session metered once a minute, for 2, 8 and 32 hours: the time per period must not grow.
+    for periods in [120i64, 480, 1920] {
+        let mut session = PricedSession::new(start, TimeZone::named("Europe/Berlin").unwrap());
+        for minute in 0..periods {
+            let at = DateTime::from_unix_timestamp(start.unix_timestamp() + minute * 60).unwrap();
+            session = session.with_period(PricedPeriod {
+                energy_kwh: "0.183".parse().unwrap(),
+                charging_hours: Number::ONE / Number::from(60u32),
+                ..PricedPeriod::new(at)
+            });
+        }
+        group.throughput(Throughput::Elements(periods.unsigned_abs()));
+        group.bench_with_input(BenchmarkId::new("periods", periods), &session, |b, session| {
+            b.iter(|| PricingEngine::new().price(black_box(session), black_box(&tariffs)).unwrap());
+        });
+    }
     group.finish();
 }
 
