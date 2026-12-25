@@ -1,12 +1,12 @@
 +++
 title = "Testkit"
 weight = 70
-description = "The ocpi-kit testkit: validated OCPI sample objects, in-memory stores with spec-accurate pagination, and MockPeer, a conformant party."
+description = "The ocpi-kit testkit: OCPI sample objects in 2.3.0, 2.2.1 and 2.1.1, a seeded generator of valid and deliberately broken documents, in-memory stores, and MockPeer, a conformant party."
 +++
 
 The `testkit` feature is the scaffolding every OCPI integration builds and nobody wants to
-maintain: conformant sample objects, stores that paginate the way the specification says, and a
-complete party you can run.
+maintain: conformant sample objects in every version, hostile ones with the answer they must get,
+stores that paginate the way the specification says, and a complete party you can run.
 
 It is deliberately dependency-light — no HTTP mocking framework, no test runner — so it works from
 a unit test, an integration test, a fuzz target or a demo binary.
@@ -22,6 +22,73 @@ let tariff = sample::tariff("T1", "0.25")?;
 
 Every one validates and round-trips through JSON, asserted by a test — a sample that quietly
 stopped conforming would make every test built on it meaningless.
+
+`sample::start_session(response_url)` and `sample::command_result()` cover the two halves of a
+remote start.
+
+### In the 2.2.1 and 2.1.1 shapes
+
+Playing a partner on an older version? `sample::v2_2_1` and `sample::v2_1_1` have the samples as
+that version writes them:
+
+```rust
+let session = sample::v2_2_1::session("101")?;
+let body = serde_json::to_string(&session)?; // what a 2.2.1 CPO pushes
+```
+
+Each is the canonical sample crossed by this crate's own conversion. For 2.2.1 a test asserts the
+crossing records no loss and upgrades back to the canonical sample — so what your handler receives
+behind a 2.2.1 router is exactly `sample::session("101")`. A 2.1.1 sample names no owner, carries
+`auth_id`, and a Session or CDR embeds the sample Location.
+
+## Many different objects: `Generator`
+
+A sample is *an* object. For a property test, a load test or a fuzz seed you want many different
+ones, and the same ones again tomorrow:
+
+```rust
+use ocpi_kit::testkit::Generator;
+use ocpi_kit::{v2_2_1, v2_3_0};
+
+let mut generator = Generator::new(42);
+let location: v2_3_0::locations::Location = generator.next();
+let cdr: v2_2_1::cdrs::Cdr = generator.next();
+```
+
+Locations, Sessions, CDRs, Tariffs and Tokens, in 2.3.0, 2.2.1 and 2.1.1. It varies identifiers, owning
+parties, coordinates, statuses, energy, times and prices, and the number of EVSEs, connectors and
+charging periods. Every draw validates, survives JSON, and crosses between the versions without
+loss; the tests check that over thousands of seeds. A CDR's energy dimensions add up to its
+`total_energy`, and its periods sit inside its start and end, because `Validate` would say so if
+they did not.
+
+The same seed draws the same objects on every platform: the state is one `u64` advanced by
+SplitMix64, with no dependency, and a test pins the sequence so a change to it is deliberate.
+
+## A hostile partner: one mutation, one verdict
+
+A partner's bug is usually one field: missing, `null`, the wrong type, too long, an enum value in
+the wrong case. `Generator::hostile` draws a valid object of any version, breaks it in one place,
+and tells you what a conforming party answers:
+
+```rust
+use ocpi_kit::testkit::{Generator, Verdict};
+use ocpi_kit::v2_2_1;
+
+let mut generator = Generator::new(42);
+let hostile = generator.hostile::<v2_2_1::tokens::Token>();
+
+println!("{} was {:?}", hostile.mutation.pointer, hostile.mutation.kind);
+let answer = my_endpoint.put(&hostile.document).await;
+match hostile.verdict {
+    Verdict::Valid => assert!(answer.is_ok()),         // an unknown member, a longer name
+    Verdict::Invalid(_) | Verdict::Undecodable(_) => assert_eq!(answer.status_code(), 2001),
+}
+```
+
+The verdict is this crate's own strict reading — the decoder, then `Validate` — so your endpoint is
+held to the same rules as the mock. `Generator::mutate(&mut value)` applies one mutation to any
+JSON document of your own, and `Verdict::of::<T>(&value)` judges one.
 
 ## In-memory stores
 
@@ -44,8 +111,8 @@ let page = store.page(&query, &base);   // Link, X-Total-Count and X-Limit alrea
 use ocpi_kit::server::OcpiRouter;
 use ocpi_kit::testkit::MockPeer;
 
-let peer = MockPeer::cpo(base.clone()).seeded();
-let app = peer.mount(OcpiRouter::new(VersionNumber::V2_3_0, base, peer.token_store())).build();
+let peer = MockPeer::cpo(root_url).seeded();
+let app = peer.router(&[VersionNumber::V2_3_0]).build();
 ```
 
 A complete OCPI party over those stores: both interfaces of Locations, Sessions, CDRs, Tariffs and
@@ -83,15 +150,18 @@ answered `ACCEPTED` and never called the `response_url` back would teach a clien
 and one that did call back would need a Charge Point to have an opinion. Version discovery
 advertises exactly what is mounted.
 
-### It speaks whichever version you publish
+### It speaks every version you name
 
 ```rust
-let app = peer.mount(OcpiRouter::new(VersionNumber::V2_2_1, base, peer.token_store())).build();
+let app = peer.router(&[VersionNumber::V2_3_0, VersionNumber::V2_2_1, VersionNumber::V2_1_1]).build();
 ```
 
-The handlers are written once, against the canonical 2.3.0 model; a 2.2.1 router answers 2.2.1 bytes,
-including a `Tariff` with no `tax_included`. See
-[Versions and conversion](@/docs/concepts/versions.md).
+One router, one `/versions`, each version under its own path. The handlers are written once,
+against the canonical 2.3.0 model; `/2.2.1/tariffs` answers a `Tariff` with no `tax_included`, and
+`/2.1.1/cdrs` a CDR with a whole Location. A partner may only call the version it registered, so
+`test_token("c")` is registered in the first version and `test_token("2.2.1")`,
+`test_token("2.1.1")` in the others. `peer.mount(router)` puts the same handlers on a router of
+your own. See [Versions and conversion](@/docs/concepts/versions.md).
 
 ## Test parties and tokens
 

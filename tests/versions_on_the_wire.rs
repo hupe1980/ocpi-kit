@@ -146,7 +146,8 @@ struct Running {
 async fn start(version: VersionNumber) -> Running {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("can bind");
     let port = listener.local_addr().expect("has an address").port();
-    let base = Url::new(format!("http://127.0.0.1:{port}")).expect("valid URL");
+    let root = Url::new(format!("http://127.0.0.1:{port}")).expect("valid URL");
+    let base = root.join(version.as_str());
 
     let cpo = Cpo {
         locations: Arc::new(InMemoryLocations::new()),
@@ -170,7 +171,8 @@ async fn start(version: VersionNumber) -> Running {
         },
     );
 
-    let app = OcpiRouter::new(version, base.clone(), tokens)
+    let app = OcpiRouter::new(root, tokens)
+        .versions([version])
         .locations_sender(cpo.clone())
         .locations_receiver(cpo.clone())
         .tariffs_sender(cpo.clone())
@@ -189,6 +191,7 @@ fn client() -> OcpiClient {
 fn peer_at(base: &Url, version: VersionNumber) -> Peer {
     Peer::builder(version, test_token("c"))
         .versions_url(base.join("versions"))
+        .acting_as(test_msp(), Role::Emsp)
         .endpoint(ModuleId::Locations, InterfaceRole::Sender, base.join("locations"))
         .endpoint(ModuleId::Locations, InterfaceRole::Receiver, base.join("receiver").join("locations"))
         .endpoint(ModuleId::Tariffs, InterfaceRole::Sender, base.join("tariffs"))
@@ -238,14 +241,18 @@ async fn a_field_2_2_1_cannot_hold_is_dropped_at_the_edge_and_nowhere_else() {
     assert!(server.cpo.locations.get("LOC1").expect("still there").help_phone.is_some());
 }
 
-#[tokio::test]
-async fn a_router_cannot_publish_a_version_this_build_cannot_write() {
-    let tokens = Arc::new(InMemoryTokenStore::new());
-    let base = Url::new("https://cpo.example.com/ocpi/cpo/2.1.1").expect("valid URL");
-    let built = std::panic::catch_unwind(|| {
-        let _ = OcpiRouter::new(VersionNumber::V2_1_1, base, tokens).build();
+#[test]
+fn a_router_cannot_publish_a_version_this_build_cannot_write() {
+    let root = || Url::new("https://cpo.example.com/ocpi/cpo").expect("valid URL");
+    let tokens = || Arc::new(InMemoryTokenStore::new());
+    let unknown = std::panic::catch_unwind(|| {
+        let _ = OcpiRouter::new(root(), tokens()).versions([VersionNumber::V2_2]).build();
     });
-    assert!(built.is_err(), "a 2.1.1 router would answer with 2.3.0 objects; it must not start");
+    assert!(unknown.is_err(), "a 2.2 router would answer with 2.3.0 objects; it must not start");
+    let anonymous = std::panic::catch_unwind(|| {
+        let _ = OcpiRouter::new(root(), tokens()).versions([VersionNumber::V2_1_1]).build();
+    });
+    assert!(anonymous.is_err(), "2.1.1 documents name no owner; the router must be told who it is");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -441,4 +448,76 @@ async fn a_hub_reports_what_a_downgrade_cost_in_the_status_message() {
         response.data.expect("still a Location").get("help_phone").is_none(),
         "and the field really is gone, rather than merely reported",
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// One router, every version
+// ---------------------------------------------------------------------------------------------
+
+/// Counts lookups, because a store is somebody's database.
+#[cfg(feature = "v2_1_1")]
+struct Counting(InMemoryTokenStore, std::sync::atomic::AtomicUsize);
+
+#[cfg(feature = "v2_1_1")]
+impl ocpi_kit::server::TokenStore for Counting {
+    fn resolve(&self, token: &CredentialsToken) -> Option<AuthenticatedPeer> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.resolve(token)
+    }
+}
+
+#[cfg(feature = "v2_1_1")]
+#[tokio::test]
+async fn one_router_lists_and_serves_every_version_and_looks_a_token_up_once() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("can bind");
+    let port = listener.local_addr().expect("has an address").port();
+    let root = Url::new(format!("http://127.0.0.1:{port}")).expect("valid URL");
+    let versions = [VersionNumber::V2_3_0, VersionNumber::V2_2_1, VersionNumber::V2_1_1];
+    let store = InMemoryTokenStore::new();
+    for version in &versions {
+        let partner = ocpi_kit::testkit::registered_peer("msp", vec![PartyRole::new(test_msp(), Role::Emsp)]);
+        store.insert(test_token(version.as_str()), partner.with_version(version.clone()));
+    }
+    let store = Arc::new(Counting(store, std::sync::atomic::AtomicUsize::new(0)));
+    let mock = ocpi_kit::testkit::MockPeer::cpo(root.clone()).seeded();
+    let router = OcpiRouter::new(root.clone(), Arc::<Counting>::clone(&store))
+        .versions([VersionNumber::V2_3_0, VersionNumber::V2_2_1])
+        .serve_2_1_1_as(PartyRole::new(test_cpo(), Role::Cpo));
+    let app = mock.mount(router).build();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let get = |url: String, token: String| async move {
+        let response = reqwest::Client::new().get(url).header("Authorization", token).send().await;
+        response.expect("the server answers").json::<serde_json::Value>().await.expect("an envelope")
+    };
+    for version in &versions {
+        let token = test_token(version.as_str()).to_header_value();
+        let listed = get(root.join("versions").to_string(), token.clone()).await;
+        let entry =
+            listed["data"].as_array().expect("a list").iter().find(|v| v["version"] == version.as_str());
+        let base = entry.unwrap_or_else(|| panic!("{version} is not listed: {listed}"))["url"].clone();
+        assert_eq!(listed["data"].as_array().map(Vec::len), Some(3));
+
+        let details = get(base.as_str().expect("a URL").to_owned(), token.clone()).await;
+        assert_eq!(details["data"]["version"], version.as_str(), "{details}");
+        let endpoints = details["data"]["endpoints"].as_array().expect("endpoints");
+        let is_2_1_1 = *version == VersionNumber::V2_1_1;
+        assert!(endpoints.iter().all(|e| e.get("role").is_none() == is_2_1_1), "{details}");
+        let tariffs = endpoints
+            .iter()
+            .find(|e| e["identifier"] == "tariffs" && e["role"] != "RECEIVER")
+            .and_then(|e| e["url"].as_str())
+            .expect("tariffs are advertised");
+
+        let before = store.1.load(std::sync::atomic::Ordering::SeqCst);
+        let page = get(tariffs.to_owned(), token).await;
+        let looked_up = store.1.load(std::sync::atomic::Ordering::SeqCst) - before;
+        assert_eq!(looked_up, 1, "{version}: one request, one lookup");
+        let tariff = &page["data"][0];
+        assert_eq!(tariff["id"], "T1", "{page}");
+        assert_eq!(tariff.get("tax_included").is_some(), *version == VersionNumber::V2_3_0, "{tariff}");
+        assert_eq!(tariff.get("country_code").is_none(), is_2_1_1, "{tariff}");
+    }
 }

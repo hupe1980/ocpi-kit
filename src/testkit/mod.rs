@@ -1,4 +1,7 @@
-//! Building blocks for testing an OCPI integration: sample objects and in-memory stores.
+//! Building blocks for testing an OCPI integration: sample objects in every modelled version
+//! ([`sample`], [`sample::v2_2_1`], `sample::v2_1_1`), a seeded [`Generator`] of many different
+//! valid ones and of valid ones broken in one place ([`Generator::hostile`]), and in-memory
+//! stores.
 //!
 //! Everything here is deliberately dependency-light — no HTTP mocking framework, no test runner —
 //! so it can be used from a unit test, an integration test, a fuzz target or a demo binary
@@ -19,11 +22,15 @@
 //! # }
 //! ```
 
+mod generate;
+mod mutate;
 #[cfg(feature = "server")]
 mod peer;
 pub mod sample;
 pub mod stores;
 
+pub use generate::{Generate, Generator};
+pub use mutate::{Hostile, Mutation, MutationKind, NESTING, Verdict};
 #[cfg(feature = "server")]
 #[cfg_attr(docsrs, doc(cfg(feature = "server")))]
 pub use peer::{MockPeer, MockPeerStores};

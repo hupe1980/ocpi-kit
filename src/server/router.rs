@@ -6,8 +6,10 @@ use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post, put};
 
+use crate::convert::legacy::Parties;
 use crate::transport::{OcpiError, Page, PageMeta, Quirks};
 use crate::types::{PartyRef, Url};
+use crate::v2_3_0::credentials::PartyRole;
 use crate::{InterfaceRole, ModuleId, VersionNumber};
 
 use super::auth::{MountedModules, TokenStore};
@@ -102,6 +104,14 @@ impl ServerConfig {
         self
     }
 
+    /// The receiver prefix as it appears in a path: without surrounding `/`, and `None` when it is
+    /// empty — `Some("/emsp/")` and `Some("emsp")` publish the same URLs, `Some("")` publishes
+    /// none.
+    #[must_use]
+    pub fn receiver_prefix(&self) -> Option<&str> {
+        self.receiver_path_prefix.as_deref().map(|p| p.trim_matches('/')).filter(|p| !p.is_empty())
+    }
+
     /// Publishes the Receiver interfaces at their bare paths, for a deployment that runs **one
     /// router per role**.
     ///
@@ -125,9 +135,30 @@ pub struct OcpiState {
     base_url: Url,
     mounted: MountedModules,
     version: VersionNumber,
+    /// Who this party is towards OCPI 2.1.1 partners; set on the 2.1.1 state only.
+    legacy: Option<Parties>,
 }
 
 impl OcpiState {
+    /// A state for a hub-side test: `config` with both interfaces of every functional module
+    /// mounted, as a hub serves them.
+    #[cfg(all(test, feature = "hub"))]
+    pub(crate) fn serving_everything(config: ServerConfig) -> Self {
+        let mut mounted = MountedModules::new();
+        for module in [ModuleId::Locations, ModuleId::Commands, ModuleId::Tariffs] {
+            mounted.add(module.clone(), InterfaceRole::Sender);
+            mounted.add(module, InterfaceRole::Receiver);
+        }
+        Self {
+            tokens: Arc::new(super::InMemoryTokenStore::new()),
+            config,
+            base_url: Url::new("https://hub.example.com/ocpi/2.3.0").expect("a valid URL"),
+            mounted,
+            version: VersionNumber::V2_3_0,
+            legacy: None,
+        }
+    }
+
     /// The configuration in use.
     #[must_use]
     pub const fn config(&self) -> &ServerConfig {
@@ -155,25 +186,69 @@ impl OcpiState {
     /// The version details this server advertises, generated from what was mounted.
     #[must_use]
     pub fn version_details(&self) -> crate::v2_3_0::versions::VersionDetails {
-        let endpoints = self
-            .mounted
-            .all()
-            .iter()
-            .map(|(module, role)| {
-                let mut url = self.base_url.clone();
-                if *role == InterfaceRole::Receiver
-                    && let Some(prefix) = &self.config.receiver_path_prefix
-                {
-                    url = url.join(prefix);
-                }
-                crate::v2_3_0::versions::Endpoint::new(module.clone(), *role, url.join(module.as_str()))
-            })
-            .collect();
-        crate::v2_3_0::versions::VersionDetails::new(self.version.clone(), endpoints)
+        version_details(&self.version, &self.base_url, &self.mounted, &self.config, self.legacy.as_ref())
+    }
+
+    /// Who this party is on an OCPI 2.1.1 connection, on the state that serves 2.1.1.
+    pub(crate) const fn legacy(&self) -> Option<&Parties> {
+        self.legacy.as_ref()
+    }
+
+    /// Whether this version's details list the interface, which is what decides whether a
+    /// request to it is answered.
+    pub(crate) fn advertises(&self, module: &ModuleId, role: InterfaceRole) -> bool {
+        self.mounted.contains(module, role) && advertised(&self.version, self.legacy.as_ref(), module, role)
     }
 }
 
-impl AuthState for Arc<OcpiState> {
+/// Whether `version` lists an interface that is mounted: Payments and Invoice Reconciliation
+/// arrived in 2.3.0.
+///
+/// OCPI 2.1.1 has seven modules and one endpoint for each: the interface the role this party
+/// holds towards 2.1.1 partners serves. A CPO sends Locations, Sessions, CDRs and Tariffs and
+/// receives Tokens and Commands; an eMSP the other way round.
+fn advertised(
+    version: &VersionNumber,
+    legacy: Option<&Parties>,
+    module: &ModuleId,
+    role: InterfaceRole,
+) -> bool {
+    if *version != VersionNumber::V2_1_1 {
+        return module.exists_in(version);
+    }
+    let we_are_cpo = legacy.is_some_and(|parties| parties.us().role == crate::v2_3_0::types::Role::Cpo);
+    match module {
+        ModuleId::Credentials => true,
+        ModuleId::Locations | ModuleId::Sessions | ModuleId::Cdrs | ModuleId::Tariffs => {
+            (role == InterfaceRole::Sender) == we_are_cpo
+        }
+        ModuleId::Tokens | ModuleId::Commands => (role == InterfaceRole::Receiver) == we_are_cpo,
+        _ => false,
+    }
+}
+
+/// The version details for what is mounted, each endpoint at the path [`endpoint_path`] gives.
+fn version_details(
+    version: &VersionNumber,
+    base_url: &Url,
+    mounted: &MountedModules,
+    config: &ServerConfig,
+    legacy: Option<&Parties>,
+) -> crate::v2_3_0::versions::VersionDetails {
+    let prefix = config.receiver_prefix();
+    let endpoints = mounted
+        .all()
+        .iter()
+        .filter(|(module, role)| advertised(version, legacy, module, *role))
+        .map(|(module, role)| {
+            let path = endpoint_path(prefix, module, *role);
+            crate::v2_3_0::versions::Endpoint::new(module.clone(), *role, base_url.join(&path))
+        })
+        .collect();
+    crate::v2_3_0::versions::VersionDetails::new(version.clone(), endpoints)
+}
+
+impl AuthState for OcpiState {
     fn tokens(&self) -> &dyn TokenStore {
         self.tokens.as_ref()
     }
@@ -194,7 +269,8 @@ impl ContentTypePolicy for Arc<OcpiState> {
     }
 }
 
-/// Builds the `axum::Router` that serves one OCPI version.
+/// Builds the `axum::Router` that serves this party's OCPI interfaces, in every version it
+/// speaks.
 ///
 /// ```no_run
 /// use std::sync::Arc;
@@ -205,11 +281,8 @@ impl ContentTypePolicy for Arc<OcpiState> {
 /// # fn build(locations: impl ocpi_kit::server::LocationsSender,
 /// #          credentials: impl ocpi_kit::server::CredentialsHandler)
 /// # -> Result<axum::Router, Box<dyn std::error::Error>> {
-/// let router = OcpiRouter::new(
-///         VersionNumber::V2_3_0,
-///         Url::new("https://cpo.example.com/ocpi/cpo/2.3.0")?,
-///         Arc::new(InMemoryTokenStore::new()),
-///     )
+/// let router = OcpiRouter::new(Url::new("https://cpo.example.com/ocpi")?, Arc::new(InMemoryTokenStore::new()))
+///     .versions([VersionNumber::V2_3_0, VersionNumber::V2_2_1])
 ///     .credentials(credentials)
 ///     .locations_sender(locations)
 ///     .build();
@@ -217,21 +290,52 @@ impl ContentTypePolicy for Arc<OcpiState> {
 /// # }
 /// ```
 ///
-/// The version details endpoint is generated from exactly what was mounted, so a peer's
-/// discovery can never disagree with what this server actually serves.
+/// Nest it where the root URL points. It answers:
+///
+/// ```text
+/// {root}/versions               every served version
+/// {root}/{version}              that version's details
+/// {root}/{version}/{module}/…   the mounted interfaces, in that version's wire format
+/// ```
+///
+/// Handlers are written once, against [`v2_3_0`](crate::v2_3_0); the router translates at the
+/// edge. The version details are generated from exactly what was mounted, so a peer's discovery
+/// can never disagree with what this server serves.
 pub struct OcpiRouter {
     router: Router<Arc<OcpiState>>,
     tokens: Arc<dyn TokenStore>,
     config: ServerConfig,
-    base_url: Url,
+    root: Url,
     mounted: MountedModules,
-    version: VersionNumber,
+    versions: Vec<VersionNumber>,
+    legacy: Option<Parties>,
 }
 
 impl OcpiRouter {
-    /// The prefix Receiver routes are mounted under, captured before the router is moved.
-    fn receiver_prefix(&self) -> Option<String> {
-        self.config.receiver_path_prefix.clone()
+    /// Records that this router serves `role` of `module` and returns where its routes go.
+    ///
+    /// The version details advertise exactly what was recorded here, at the path
+    /// [`endpoint_path`] gives, and the routes are mounted below that same path.
+    fn endpoint(&mut self, module: ModuleId, role: InterfaceRole) -> Endpoint {
+        let path = endpoint_path(self.config.receiver_prefix(), &module, role);
+        self.mounted.add(module, role);
+        Endpoint(path)
+    }
+
+    /// The version details this router will advertise for `version` once built: every interface
+    /// mounted so far, at the URL a partner must call. `None` for a version it does not serve.
+    ///
+    /// The same document is served at `{root}/{version}`. Print it at start-up, or assert on it
+    /// in a test, to see what partners will see.
+    #[must_use]
+    pub fn version_details(
+        &self,
+        version: &VersionNumber,
+    ) -> Option<crate::v2_3_0::versions::VersionDetails> {
+        self.versions.contains(version).then(|| {
+            let base = self.root.join(version.as_str());
+            version_details(version, &base, &self.mounted, &self.config, self.legacy.as_ref())
+        })
     }
 
     /// Refuses, with an explanation, a combination no router can serve.
@@ -252,9 +356,7 @@ impl OcpiRouter {
         let other =
             if mounting == InterfaceRole::Sender { InterfaceRole::Receiver } else { InterfaceRole::Sender };
         assert!(
-            !(ambiguous
-                && self.config.receiver_path_prefix.is_none()
-                && self.mounted.contains(module, other)),
+            !(ambiguous && self.config.receiver_prefix().is_none() && self.mounted.contains(module, other)),
             "cannot mount both interfaces of the {module} module on one router with no \
                  receiver path prefix: the Sender and Receiver URLs have the same shape, so no \
                  route ordering can tell them apart. Either set \
@@ -263,17 +365,54 @@ impl OcpiRouter {
         );
     }
 
-    /// Starts a router for one OCPI version, published under `base_url`.
+    /// Starts a router published under `root`, serving the canonical version.
     #[must_use]
-    pub fn new(version: VersionNumber, base_url: Url, tokens: Arc<dyn TokenStore>) -> Self {
+    pub fn new(root: Url, tokens: Arc<dyn TokenStore>) -> Self {
         Self {
             router: Router::new(),
             tokens,
             config: ServerConfig::default(),
-            base_url,
+            root,
             mounted: MountedModules::new(),
-            version,
+            versions: vec![crate::CANONICAL_VERSION],
+            legacy: None,
         }
+    }
+
+    /// Sets the versions this router serves; `/versions` lists exactly these.
+    ///
+    /// Any version this build can translate. OCPI 2.1.1 needs one more statement, so it is
+    /// added with [`serve_2_1_1_as`](Self::serve_2_1_1_as).
+    #[must_use]
+    pub fn versions(mut self, versions: impl IntoIterator<Item = VersionNumber>) -> Self {
+        let legacy = self.versions.contains(&VersionNumber::V2_1_1);
+        self.versions.clear();
+        for version in versions.into_iter().chain(legacy.then_some(VersionNumber::V2_1_1)) {
+            if !self.versions.contains(&version) {
+                self.versions.push(version);
+            }
+        }
+        self
+    }
+
+    /// Also serves OCPI 2.1.1, as `us`: a party in the role of CPO or eMSP.
+    ///
+    /// OCPI 2.1.1 writes neither into its documents. Its credentials name one party and no
+    /// role, its objects no owner, and its version details one endpoint per module. Saying who
+    /// this party is settles all three: a 2.1.1 partner is given the other role, objects are
+    /// owned by whichever of the two owns that kind, and each module is listed at the interface
+    /// this role serves. A party that is both CPO and eMSP towards 2.1.1 partners runs one
+    /// router for each.
+    #[must_use]
+    pub fn serve_2_1_1_as(mut self, us: PartyRole) -> Self {
+        self.legacy =
+            Some(Parties::acting_as(&us).unwrap_or_else(|| {
+                panic!("OCPI 2.1.1 knows the roles CPO and EMSP; {:?} is neither", us.role)
+            }));
+        if !self.versions.contains(&VersionNumber::V2_1_1) {
+            self.versions.push(VersionNumber::V2_1_1);
+        }
+        self
     }
 
     /// Overrides the server configuration.
@@ -287,15 +426,15 @@ impl OcpiRouter {
     #[must_use]
     pub fn credentials<H: CredentialsHandler>(mut self, handler: H) -> Self {
         let handler = Arc::new(handler);
-        self.mounted.add(ModuleId::Credentials, InterfaceRole::Sender);
+        let at = self.endpoint(ModuleId::Credentials, InterfaceRole::Sender);
         let get_handler = Arc::clone(&handler);
         let post_handler = Arc::clone(&handler);
         let put_handler = Arc::clone(&handler);
         let delete_handler = handler;
         self.router = self.router.route(
-            "/credentials",
-            get(async move |auth: Auth, ids: Ids| -> Result<_, OcpiErrorResponse> {
-                let context = context_of(auth, ids, Routing(None), &ModuleId::Credentials)?;
+            &at.path(""),
+            get(async move |auth: Auth, here: Here, ids: Ids| -> Result<_, OcpiErrorResponse> {
+                let context = context_of(auth, here, ids, Routing(None), &ModuleId::Credentials)?;
                 let ids = context.ids.clone();
                 get_handler
                     .get(context)
@@ -305,10 +444,11 @@ impl OcpiRouter {
             })
             .post(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             OcpiJson(body): OcpiJson<crate::v2_3_0::credentials::Credentials>|
                             -> Result<_, OcpiErrorResponse> {
-                    let context = context_of(auth, ids, Routing(None), &ModuleId::Credentials)?;
+                    let context = context_of(auth, here, ids, Routing(None), &ModuleId::Credentials)?;
                     let ids = context.ids.clone();
                     post_handler
                         .post(body, context)
@@ -319,10 +459,11 @@ impl OcpiRouter {
             )
             .put(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             OcpiJson(body): OcpiJson<crate::v2_3_0::credentials::Credentials>|
                             -> Result<_, OcpiErrorResponse> {
-                    let context = context_of(auth, ids, Routing(None), &ModuleId::Credentials)?;
+                    let context = context_of(auth, here, ids, Routing(None), &ModuleId::Credentials)?;
                     let ids = context.ids.clone();
                     put_handler
                         .put(body, context)
@@ -331,15 +472,17 @@ impl OcpiRouter {
                         .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids))
                 },
             )
-            .delete(async move |auth: Auth, ids: Ids| -> Result<_, OcpiErrorResponse> {
-                let context = context_of(auth, ids, Routing(None), &ModuleId::Credentials)?;
-                let ids = context.ids.clone();
-                delete_handler
-                    .delete(context)
-                    .await
-                    .map(|()| OcpiReply::<()>::no_content().with_ids(ids.clone()))
-                    .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids))
-            }),
+            .delete(
+                async move |auth: Auth, here: Here, ids: Ids| -> Result<_, OcpiErrorResponse> {
+                    let context = context_of(auth, here, ids, Routing(None), &ModuleId::Credentials)?;
+                    let ids = context.ids.clone();
+                    delete_handler
+                        .delete(context)
+                        .await
+                        .map(|()| OcpiReply::<()>::no_content().with_ids(ids.clone()))
+                        .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids))
+                },
+            ),
         );
         self
     }
@@ -349,7 +492,7 @@ impl OcpiRouter {
     pub fn locations_sender<H: LocationsSender>(mut self, handler: H) -> Self {
         self.check_interface_conflict(&ModuleId::Locations, InterfaceRole::Sender);
         let handler = Arc::new(handler);
-        self.mounted.add(ModuleId::Locations, InterfaceRole::Sender);
+        let at = self.endpoint(ModuleId::Locations, InterfaceRole::Sender);
 
         let list = Arc::clone(&handler);
         let one = Arc::clone(&handler);
@@ -359,15 +502,16 @@ impl OcpiRouter {
         self.router = self
             .router
             .route(
-                "/locations",
+                &at.path(""),
                 get(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 PageParams(query): PageParams,
                                 State(state): State<Arc<OcpiState>>|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::Locations)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Locations)?;
                         let ids = context.ids.clone();
                         let responder = context.addressed_to().cloned();
                         let response_routing = responder.as_ref().and_then(|r| context.response_routing(r));
@@ -386,14 +530,15 @@ impl OcpiRouter {
                 ),
             )
             .route(
-                "/locations/{location_id}",
+                &at.path("/{location_id}"),
                 get(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path(location_id): Path<String>|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::Locations)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Locations)?;
                         let ids = context.ids.clone();
                         one.location(location_id, context)
                             .await
@@ -403,14 +548,15 @@ impl OcpiRouter {
                 ),
             )
             .route(
-                "/locations/{location_id}/{evse_uid}",
+                &at.path("/{location_id}/{evse_uid}"),
                 get(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path((location_id, evse_uid)): Path<(String, String)>|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::Locations)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Locations)?;
                         let ids = context.ids.clone();
                         evse.evse(location_id, evse_uid, context)
                             .await
@@ -420,9 +566,10 @@ impl OcpiRouter {
                 ),
             )
             .route(
-                "/locations/{location_id}/{evse_uid}/{connector_id}",
+                &at.path("/{location_id}/{evse_uid}/{connector_id}"),
                 get(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path((location_id, evse_uid, connector_id)): Path<(
@@ -431,7 +578,7 @@ impl OcpiRouter {
                         String,
                     )>|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::Locations)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Locations)?;
                         let ids = context.ids.clone();
                         connector
                             .connector(location_id, evse_uid, connector_id, context)
@@ -448,10 +595,9 @@ impl OcpiRouter {
     /// and `PATCH` of an EVSE or a Connector inside one.
     #[must_use]
     pub fn locations_receiver<H: LocationsReceiver>(mut self, handler: H) -> Self {
-        let prefix = self.receiver_prefix();
         self.check_interface_conflict(&ModuleId::Locations, InterfaceRole::Receiver);
         let handler = Arc::new(handler);
-        self.mounted.add(ModuleId::Locations, InterfaceRole::Receiver);
+        let at = self.endpoint(ModuleId::Locations, InterfaceRole::Receiver);
 
         let get_one = Arc::clone(&handler);
         let put_location = Arc::clone(&handler);
@@ -464,9 +610,10 @@ impl OcpiRouter {
         self.router = self
             .router
             .route(
-                &receiver_path(prefix.as_deref(), "/locations/{country_code}/{party_id}/{location_id}"),
+                &at.path("/{country_code}/{party_id}/{location_id}"),
                 get(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path((country_code, party_id, location_id)): Path<(
@@ -477,6 +624,7 @@ impl OcpiRouter {
                                 -> Result<_, OcpiErrorResponse> {
                         let (context, owner) = owned_context(
                             auth,
+                            here,
                             ids,
                             routing,
                             &ModuleId::Locations,
@@ -493,6 +641,7 @@ impl OcpiRouter {
                 )
                 .put(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path((country_code, party_id, location_id)): Path<(
@@ -504,6 +653,7 @@ impl OcpiRouter {
                                 -> Result<_, OcpiErrorResponse> {
                         let (context, owner) = owned_context(
                             auth,
+                            here,
                             ids,
                             routing,
                             &ModuleId::Locations,
@@ -533,6 +683,7 @@ impl OcpiRouter {
                 )
                 .patch(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path((country_code, party_id, location_id)): Path<(
@@ -544,6 +695,7 @@ impl OcpiRouter {
                                 -> Result<_, OcpiErrorResponse> {
                         let (context, owner) = owned_context(
                             auth,
+                            here,
                             ids,
                             routing,
                             &ModuleId::Locations,
@@ -560,12 +712,10 @@ impl OcpiRouter {
                 ),
             )
             .route(
-                &receiver_path(
-                    prefix.as_deref(),
-                    "/locations/{country_code}/{party_id}/{location_id}/{evse_uid}",
-                ),
+                &at.path("/{country_code}/{party_id}/{location_id}/{evse_uid}"),
                 put(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path((country_code, party_id, location_id, evse_uid)): Path<(
@@ -578,6 +728,7 @@ impl OcpiRouter {
                                 -> Result<_, OcpiErrorResponse> {
                         let (context, owner) = owned_context(
                             auth,
+                            here,
                             ids,
                             routing,
                             &ModuleId::Locations,
@@ -600,6 +751,7 @@ impl OcpiRouter {
                 )
                 .patch(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path((country_code, party_id, location_id, evse_uid)): Path<(
@@ -612,6 +764,7 @@ impl OcpiRouter {
                                 -> Result<_, OcpiErrorResponse> {
                         let (context, owner) = owned_context(
                             auth,
+                            here,
                             ids,
                             routing,
                             &ModuleId::Locations,
@@ -628,12 +781,10 @@ impl OcpiRouter {
                 ),
             )
             .route(
-                &receiver_path(
-                    prefix.as_deref(),
-                    "/locations/{country_code}/{party_id}/{location_id}/{evse_uid}/{connector_id}",
-                ),
+                &at.path("/{country_code}/{party_id}/{location_id}/{evse_uid}/{connector_id}"),
                 put(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path((country_code, party_id, location_id, evse_uid, connector_id)): Path<
@@ -643,6 +794,7 @@ impl OcpiRouter {
                                 -> Result<_, OcpiErrorResponse> {
                         let (context, owner) = owned_context(
                             auth,
+                            here,
                             ids,
                             routing,
                             &ModuleId::Locations,
@@ -665,6 +817,7 @@ impl OcpiRouter {
                 )
                 .patch(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path((country_code, party_id, location_id, evse_uid, connector_id)): Path<
@@ -674,6 +827,7 @@ impl OcpiRouter {
                                 -> Result<_, OcpiErrorResponse> {
                         let (context, owner) = owned_context(
                             auth,
+                            here,
                             ids,
                             routing,
                             &ModuleId::Locations,
@@ -696,22 +850,23 @@ impl OcpiRouter {
     #[must_use]
     pub fn tokens_sender<H: TokensSender>(mut self, handler: H) -> Self {
         let handler = Arc::new(handler);
-        self.mounted.add(ModuleId::Tokens, InterfaceRole::Sender);
+        let at = self.endpoint(ModuleId::Tokens, InterfaceRole::Sender);
         let list = Arc::clone(&handler);
         let authorize = handler;
 
         self.router = self
             .router
             .route(
-                "/tokens",
+                &at.path(""),
                 get(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 PageParams(query): PageParams,
                                 State(state): State<Arc<OcpiState>>|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::Tokens)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Tokens)?;
                         let ids = context.ids.clone();
                         list.list(query, context)
                             .await
@@ -721,16 +876,17 @@ impl OcpiRouter {
                 ),
             )
             .route(
-                "/tokens/{token_uid}/authorize",
+                &at.path("/{token_uid}/authorize"),
                 post(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path(token_uid): Path<String>,
                                 Query(params): Query<TokenTypeQuery>,
                                 body: axum::body::Bytes|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::Tokens)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Tokens)?;
                         let ids = context.ids.clone();
                         // "LocationReferences: Location and EVSEs for which the driver wants to
                         //  charge" — the body is optional, so an empty or `{}` body means
@@ -752,24 +908,24 @@ impl OcpiRouter {
     /// Mounts the Tokens Receiver interface.
     #[must_use]
     pub fn tokens_receiver<H: TokensReceiver>(mut self, handler: H) -> Self {
-        let prefix = self.receiver_prefix();
         let handler = Arc::new(handler);
-        self.mounted.add(ModuleId::Tokens, InterfaceRole::Receiver);
+        let at = self.endpoint(ModuleId::Tokens, InterfaceRole::Receiver);
         let get_one = Arc::clone(&handler);
         let put_one = Arc::clone(&handler);
         let patch_one = handler;
 
         self.router = self.router.route(
-            &receiver_path(prefix.as_deref(), "/tokens/{country_code}/{party_id}/{token_uid}"),
+            &at.path("/{country_code}/{party_id}/{token_uid}"),
             get(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             routing: Routing,
                             Path((country_code, party_id, token_uid)): Path<(String, String, String)>,
                             Query(params): Query<TokenTypeQuery>|
                             -> Result<_, OcpiErrorResponse> {
                     let (context, owner) =
-                        owned_context(auth, ids, routing, &ModuleId::Tokens, &country_code, &party_id)?;
+                        owned_context(auth, here, ids, routing, &ModuleId::Tokens, &country_code, &party_id)?;
                     let ids = context.ids.clone();
                     get_one
                         .token(owner, token_uid, params.token_type, context)
@@ -780,13 +936,14 @@ impl OcpiRouter {
             )
             .put(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             routing: Routing,
                             Path((country_code, party_id, token_uid)): Path<(String, String, String)>,
                             OcpiJson(token): OcpiJson<crate::v2_3_0::tokens::Token>|
                             -> Result<_, OcpiErrorResponse> {
                     let (context, owner) =
-                        owned_context(auth, ids, routing, &ModuleId::Tokens, &country_code, &party_id)?;
+                        owned_context(auth, here, ids, routing, &ModuleId::Tokens, &country_code, &party_id)?;
                     let ids = context.ids.clone();
                     pushed_matches_path_as(
                         "uid",
@@ -807,6 +964,7 @@ impl OcpiRouter {
             )
             .patch(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             routing: Routing,
                             Path((country_code, party_id, token_uid)): Path<(String, String, String)>,
@@ -814,7 +972,7 @@ impl OcpiRouter {
                             OcpiPatch(patch): OcpiPatch<crate::v2_3_0::tokens::Token>|
                             -> Result<_, OcpiErrorResponse> {
                     let (context, owner) =
-                        owned_context(auth, ids, routing, &ModuleId::Tokens, &country_code, &party_id)?;
+                        owned_context(auth, here, ids, routing, &ModuleId::Tokens, &country_code, &party_id)?;
                     let ids = context.ids.clone();
                     patch_one
                         .patch_token(owner, token_uid, params.token_type, patch, context)
@@ -831,17 +989,18 @@ impl OcpiRouter {
     #[must_use]
     pub fn cdrs_sender<H: CdrsSender>(mut self, handler: H) -> Self {
         let handler = Arc::new(handler);
-        self.mounted.add(ModuleId::Cdrs, InterfaceRole::Sender);
+        let at = self.endpoint(ModuleId::Cdrs, InterfaceRole::Sender);
         self.router = self.router.route(
-            "/cdrs",
+            &at.path(""),
             get(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             routing: Routing,
                             PageParams(query): PageParams,
                             State(state): State<Arc<OcpiState>>|
                             -> Result<_, OcpiErrorResponse> {
-                    let context = context_of(auth, ids, routing, &ModuleId::Cdrs)?;
+                    let context = context_of(auth, here, ids, routing, &ModuleId::Cdrs)?;
                     let ids = context.ids.clone();
                     handler
                         .list(query, context)
@@ -857,23 +1016,23 @@ impl OcpiRouter {
     /// Mounts the CDRs Receiver interface, including the `POST` that returns a `Location` header.
     #[must_use]
     pub fn cdrs_receiver<H: CdrsReceiver>(mut self, handler: H) -> Self {
-        let prefix = self.receiver_prefix();
         let handler = Arc::new(handler);
-        self.mounted.add(ModuleId::Cdrs, InterfaceRole::Receiver);
+        let at = self.endpoint(ModuleId::Cdrs, InterfaceRole::Receiver);
         let get_one = Arc::clone(&handler);
         let post_one = handler;
 
         self.router = self
             .router
             .route(
-                &receiver_path(prefix.as_deref(), "/cdrs"),
+                &at.path(""),
                 post(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 OcpiJson(cdr): OcpiJson<crate::v2_3_0::cdrs::Cdr>|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::Cdrs)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Cdrs)?;
                         let ids = context.ids.clone();
                         post_one
                             .post_cdr(cdr, context)
@@ -893,14 +1052,15 @@ impl OcpiRouter {
                 ),
             )
             .route(
-                &receiver_path(prefix.as_deref(), "/cdrs/{cdr_id}"),
+                &at.path("/{cdr_id}"),
                 get(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path(cdr_id): Path<String>|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::Cdrs)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Cdrs)?;
                         let ids = context.ids.clone();
                         get_one
                             .cdr(cdr_id, context)
@@ -917,22 +1077,23 @@ impl OcpiRouter {
     #[must_use]
     pub fn sessions_sender<H: SessionsSender>(mut self, handler: H) -> Self {
         let handler = Arc::new(handler);
-        self.mounted.add(ModuleId::Sessions, InterfaceRole::Sender);
+        let at = self.endpoint(ModuleId::Sessions, InterfaceRole::Sender);
         let list = Arc::clone(&handler);
         let preferences = handler;
 
         self.router = self
             .router
             .route(
-                "/sessions",
+                &at.path(""),
                 get(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 PageParams(query): PageParams,
                                 State(state): State<Arc<OcpiState>>|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::Sessions)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Sessions)?;
                         let ids = context.ids.clone();
                         list.list(query, context)
                             .await
@@ -942,15 +1103,16 @@ impl OcpiRouter {
                 ),
             )
             .route(
-                "/sessions/{session_id}/charging_preferences",
+                &at.path("/{session_id}/charging_preferences"),
                 put(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path(session_id): Path<String>,
                                 OcpiJson(body): OcpiJson<crate::v2_3_0::sessions::ChargingPreferences>|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::Sessions)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Sessions)?;
                         let ids = context.ids.clone();
                         preferences
                             .set_charging_preferences(session_id, body, context)
@@ -966,23 +1128,30 @@ impl OcpiRouter {
     /// Mounts the Sessions Receiver interface.
     #[must_use]
     pub fn sessions_receiver<H: SessionsReceiver>(mut self, handler: H) -> Self {
-        let prefix = self.receiver_prefix();
         let handler = Arc::new(handler);
-        self.mounted.add(ModuleId::Sessions, InterfaceRole::Receiver);
+        let at = self.endpoint(ModuleId::Sessions, InterfaceRole::Receiver);
         let get_one = Arc::clone(&handler);
         let put_one = Arc::clone(&handler);
         let patch_one = handler;
 
         self.router = self.router.route(
-            &receiver_path(prefix.as_deref(), "/sessions/{country_code}/{party_id}/{session_id}"),
+            &at.path("/{country_code}/{party_id}/{session_id}"),
             get(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             routing: Routing,
                             Path((country_code, party_id, session_id)): Path<(String, String, String)>|
                             -> Result<_, OcpiErrorResponse> {
-                    let (context, owner) =
-                        owned_context(auth, ids, routing, &ModuleId::Sessions, &country_code, &party_id)?;
+                    let (context, owner) = owned_context(
+                        auth,
+                        here,
+                        ids,
+                        routing,
+                        &ModuleId::Sessions,
+                        &country_code,
+                        &party_id,
+                    )?;
                     let ids = context.ids.clone();
                     get_one
                         .session(owner, session_id, context)
@@ -993,13 +1162,21 @@ impl OcpiRouter {
             )
             .put(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             routing: Routing,
                             Path((country_code, party_id, session_id)): Path<(String, String, String)>,
                             OcpiJson(session): OcpiJson<crate::v2_3_0::sessions::Session>|
                             -> Result<_, OcpiErrorResponse> {
-                    let (context, owner) =
-                        owned_context(auth, ids, routing, &ModuleId::Sessions, &country_code, &party_id)?;
+                    let (context, owner) = owned_context(
+                        auth,
+                        here,
+                        ids,
+                        routing,
+                        &ModuleId::Sessions,
+                        &country_code,
+                        &party_id,
+                    )?;
                     let ids = context.ids.clone();
                     pushed_matches_path(
                         (&country_code, &party_id, &session_id),
@@ -1019,13 +1196,21 @@ impl OcpiRouter {
             )
             .patch(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             routing: Routing,
                             Path((country_code, party_id, session_id)): Path<(String, String, String)>,
                             OcpiPatch(patch): OcpiPatch<crate::v2_3_0::sessions::Session>|
                             -> Result<_, OcpiErrorResponse> {
-                    let (context, owner) =
-                        owned_context(auth, ids, routing, &ModuleId::Sessions, &country_code, &party_id)?;
+                    let (context, owner) = owned_context(
+                        auth,
+                        here,
+                        ids,
+                        routing,
+                        &ModuleId::Sessions,
+                        &country_code,
+                        &party_id,
+                    )?;
                     let ids = context.ids.clone();
                     patch_one
                         .patch_session(owner, session_id, patch, context)
@@ -1042,17 +1227,18 @@ impl OcpiRouter {
     #[must_use]
     pub fn tariffs_sender<H: TariffsSender>(mut self, handler: H) -> Self {
         let handler = Arc::new(handler);
-        self.mounted.add(ModuleId::Tariffs, InterfaceRole::Sender);
+        let at = self.endpoint(ModuleId::Tariffs, InterfaceRole::Sender);
         self.router = self.router.route(
-            "/tariffs",
+            &at.path(""),
             get(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             routing: Routing,
                             PageParams(query): PageParams,
                             State(state): State<Arc<OcpiState>>|
                             -> Result<_, OcpiErrorResponse> {
-                    let context = context_of(auth, ids, routing, &ModuleId::Tariffs)?;
+                    let context = context_of(auth, here, ids, routing, &ModuleId::Tariffs)?;
                     let ids = context.ids.clone();
                     handler
                         .list(query, context)
@@ -1068,23 +1254,30 @@ impl OcpiRouter {
     /// Mounts the Tariffs Receiver interface, including the `DELETE`.
     #[must_use]
     pub fn tariffs_receiver<H: TariffsReceiver>(mut self, handler: H) -> Self {
-        let prefix = self.receiver_prefix();
         let handler = Arc::new(handler);
-        self.mounted.add(ModuleId::Tariffs, InterfaceRole::Receiver);
+        let at = self.endpoint(ModuleId::Tariffs, InterfaceRole::Receiver);
         let get_one = Arc::clone(&handler);
         let put_one = Arc::clone(&handler);
         let delete_one = handler;
 
         self.router = self.router.route(
-            &receiver_path(prefix.as_deref(), "/tariffs/{country_code}/{party_id}/{tariff_id}"),
+            &at.path("/{country_code}/{party_id}/{tariff_id}"),
             get(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             routing: Routing,
                             Path((country_code, party_id, tariff_id)): Path<(String, String, String)>|
                             -> Result<_, OcpiErrorResponse> {
-                    let (context, owner) =
-                        owned_context(auth, ids, routing, &ModuleId::Tariffs, &country_code, &party_id)?;
+                    let (context, owner) = owned_context(
+                        auth,
+                        here,
+                        ids,
+                        routing,
+                        &ModuleId::Tariffs,
+                        &country_code,
+                        &party_id,
+                    )?;
                     let ids = context.ids.clone();
                     get_one
                         .tariff(owner, tariff_id, context)
@@ -1095,13 +1288,21 @@ impl OcpiRouter {
             )
             .put(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             routing: Routing,
                             Path((country_code, party_id, tariff_id)): Path<(String, String, String)>,
                             OcpiJson(tariff): OcpiJson<crate::v2_3_0::tariffs::Tariff>|
                             -> Result<_, OcpiErrorResponse> {
-                    let (context, owner) =
-                        owned_context(auth, ids, routing, &ModuleId::Tariffs, &country_code, &party_id)?;
+                    let (context, owner) = owned_context(
+                        auth,
+                        here,
+                        ids,
+                        routing,
+                        &ModuleId::Tariffs,
+                        &country_code,
+                        &party_id,
+                    )?;
                     let ids = context.ids.clone();
                     pushed_matches_path(
                         (&country_code, &party_id, &tariff_id),
@@ -1122,12 +1323,20 @@ impl OcpiRouter {
             // On the object route itself, the URL the client builds: no trailing slash.
             .delete(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             routing: Routing,
                             Path((country_code, party_id, tariff_id)): Path<(String, String, String)>|
                             -> Result<_, OcpiErrorResponse> {
-                    let (context, owner) =
-                        owned_context(auth, ids, routing, &ModuleId::Tariffs, &country_code, &party_id)?;
+                    let (context, owner) = owned_context(
+                        auth,
+                        here,
+                        ids,
+                        routing,
+                        &ModuleId::Tariffs,
+                        &country_code,
+                        &party_id,
+                    )?;
                     let ids = context.ids.clone();
                     delete_one
                         .delete_tariff(owner, tariff_id, context)
@@ -1145,17 +1354,18 @@ impl OcpiRouter {
     #[must_use]
     pub fn invoice_reconciliation_sender<H: InvoiceReconciliationSender>(mut self, handler: H) -> Self {
         let handler = Arc::new(handler);
-        self.mounted.add(ModuleId::InvoiceReconciliation, InterfaceRole::Sender);
+        let at = self.endpoint(ModuleId::InvoiceReconciliation, InterfaceRole::Sender);
         self.router = self.router.route(
-            "/invoicereconciliation",
+            &at.path(""),
             get(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             routing: Routing,
                             PageParams(query): PageParams,
                             State(state): State<Arc<OcpiState>>|
                             -> Result<_, OcpiErrorResponse> {
-                    let context = context_of(auth, ids, routing, &ModuleId::InvoiceReconciliation)?;
+                    let context = context_of(auth, here, ids, routing, &ModuleId::InvoiceReconciliation)?;
                     let ids = context.ids.clone();
                     handler
                         .list(query, context)
@@ -1177,24 +1387,24 @@ impl OcpiRouter {
     pub fn invoice_reconciliation_receiver<H: InvoiceReconciliationReceiver>(mut self, handler: H) -> Self {
         use crate::v2_3_0::invoice_reconciliation::InvoiceReconciliationRecord;
 
-        let prefix = self.receiver_prefix();
         let handler = Arc::new(handler);
-        self.mounted.add(ModuleId::InvoiceReconciliation, InterfaceRole::Receiver);
+        let at = self.endpoint(ModuleId::InvoiceReconciliation, InterfaceRole::Receiver);
         let post_one = Arc::clone(&handler);
         let get_one = Arc::clone(&handler);
         let put_one = Arc::clone(&handler);
         let delete_one = handler;
 
         self.router = self.router.route(
-            &receiver_path(prefix.as_deref(), "/invoicereconciliation"),
+            &at.path(""),
             post(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             routing: Routing,
                             OcpiJson(record): OcpiJson<InvoiceReconciliationRecord>|
                             -> Result<_, OcpiErrorResponse> {
                     let request_ids = ids.0.clone();
-                    let context = context_of(auth, ids, routing, &ModuleId::InvoiceReconciliation)?;
+                    let context = context_of(auth, here, ids, routing, &ModuleId::InvoiceReconciliation)?;
                     context
                         .peer
                         .check_ownership(&record.owner_party())
@@ -1213,15 +1423,17 @@ impl OcpiRouter {
             ),
         );
         self.router = self.router.route(
-            &receiver_path(prefix.as_deref(), "/invoicereconciliation/{country_code}/{party_id}/{id}"),
+            &at.path("/{country_code}/{party_id}/{id}"),
             get(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             routing: Routing,
                             Path((country_code, party_id, id)): Path<(String, String, String)>|
                             -> Result<_, OcpiErrorResponse> {
                     let (context, owner) = owned_context(
                         auth,
+                        here,
                         ids,
                         routing,
                         &ModuleId::InvoiceReconciliation,
@@ -1238,6 +1450,7 @@ impl OcpiRouter {
             )
             .put(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             routing: Routing,
                             Path((country_code, party_id, id)): Path<(String, String, String)>,
@@ -1245,6 +1458,7 @@ impl OcpiRouter {
                             -> Result<_, OcpiErrorResponse> {
                     let (context, owner) = owned_context(
                         auth,
+                        here,
                         ids,
                         routing,
                         &ModuleId::InvoiceReconciliation,
@@ -1270,12 +1484,14 @@ impl OcpiRouter {
             )
             .delete(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             routing: Routing,
                             Path((country_code, party_id, id)): Path<(String, String, String)>|
                             -> Result<_, OcpiErrorResponse> {
                     let (context, owner) = owned_context(
                         auth,
+                        here,
                         ids,
                         routing,
                         &ModuleId::InvoiceReconciliation,
@@ -1298,17 +1514,18 @@ impl OcpiRouter {
     #[must_use]
     pub fn commands_receiver<H: CommandsReceiver>(mut self, handler: H) -> Self {
         let handler = Arc::new(handler);
-        self.mounted.add(ModuleId::Commands, InterfaceRole::Receiver);
+        let at = self.endpoint(ModuleId::Commands, InterfaceRole::Receiver);
         self.router = self.router.route(
-            "/commands/{command}",
+            &at.path("/{command}"),
             post(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             routing: Routing,
                             Path(command_name): Path<String>,
                             body: axum::body::Bytes|
                             -> Result<_, OcpiErrorResponse> {
-                    let context = context_of(auth, ids, routing, &ModuleId::Commands)?;
+                    let context = context_of(auth, here, ids, routing, &ModuleId::Commands)?;
                     let ids = context.ids.clone();
                     let command = parse_command(&command_name, &body)
                         .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids.clone()))?;
@@ -1329,16 +1546,17 @@ impl OcpiRouter {
     #[must_use]
     pub fn hub_client_info_sender<H: HubClientInfoSender>(mut self, handler: H) -> Self {
         let handler = Arc::new(handler);
-        self.mounted.add(ModuleId::HubClientInfo, InterfaceRole::Sender);
+        let at = self.endpoint(ModuleId::HubClientInfo, InterfaceRole::Sender);
         self.router = self.router.route(
-            "/hubclientinfo",
+            &at.path(""),
             get(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             PageParams(query): PageParams,
                             State(state): State<Arc<OcpiState>>|
                             -> Result<_, OcpiErrorResponse> {
-                    let context = context_of(auth, ids, Routing(None), &ModuleId::HubClientInfo)?;
+                    let context = context_of(auth, here, ids, Routing(None), &ModuleId::HubClientInfo)?;
                     let ids = context.ids.clone();
                     handler
                         .list(query, context)
@@ -1359,21 +1577,21 @@ impl OcpiRouter {
     /// apply here.
     #[must_use]
     pub fn hub_client_info_receiver<H: HubClientInfoReceiver>(mut self, handler: H) -> Self {
-        let prefix = self.receiver_prefix();
         let handler = Arc::new(handler);
-        self.mounted.add(ModuleId::HubClientInfo, InterfaceRole::Receiver);
+        let at = self.endpoint(ModuleId::HubClientInfo, InterfaceRole::Receiver);
         let get_one = Arc::clone(&handler);
         let put_one = handler;
 
         self.router = self.router.route(
-            &receiver_path(prefix.as_deref(), "/hubclientinfo/{country_code}/{party_id}"),
+            &at.path("/{country_code}/{party_id}"),
             get(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             Path((country_code, party_id)): Path<(String, String)>|
                             -> Result<_, OcpiErrorResponse> {
                     let request_ids = ids.0.clone();
-                    let context = context_of(auth, ids, Routing(None), &ModuleId::HubClientInfo)?;
+                    let context = context_of(auth, here, ids, Routing(None), &ModuleId::HubClientInfo)?;
                     let Owner(party) = Owner::from_path(&country_code, &party_id)
                         .map_err(|e| OcpiErrorResponse::new(e).with_ids(request_ids.clone()))?;
                     get_one
@@ -1385,12 +1603,13 @@ impl OcpiRouter {
             )
             .put(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             Path((country_code, party_id)): Path<(String, String)>,
                             OcpiJson(info): OcpiJson<crate::v2_3_0::hub_client_info::ClientInfo>|
                             -> Result<_, OcpiErrorResponse> {
                     let request_ids = ids.0.clone();
-                    let context = context_of(auth, ids, Routing(None), &ModuleId::HubClientInfo)?;
+                    let context = context_of(auth, here, ids, Routing(None), &ModuleId::HubClientInfo)?;
                     let Owner(party) = Owner::from_path(&country_code, &party_id)
                         .map_err(|e| OcpiErrorResponse::new(e).with_ids(request_ids.clone()))?;
                     put_one
@@ -1419,17 +1638,18 @@ impl OcpiRouter {
     #[must_use]
     pub fn commands_sender<H: CommandsSender>(mut self, handler: H) -> Self {
         let handler = Arc::new(handler);
-        self.mounted.add(ModuleId::Commands, InterfaceRole::Sender);
+        let at = self.endpoint(ModuleId::Commands, InterfaceRole::Sender);
         self.router = self.router.route(
-            "/commands/{command}/{unique_id}",
+            &at.path("/{command}/{unique_id}"),
             post(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             routing: Routing,
                             Path((_command, unique_id)): Path<(String, String)>,
                             OcpiJson(result): OcpiJson<crate::v2_3_0::commands::CommandResult>|
                             -> Result<_, OcpiErrorResponse> {
-                    let context = context_of(auth, ids, routing, &ModuleId::Commands)?;
+                    let context = context_of(auth, here, ids, routing, &ModuleId::Commands)?;
                     let ids = context.ids.clone();
                     handler
                         .command_result(unique_id, result, context)
@@ -1446,24 +1666,24 @@ impl OcpiRouter {
     #[must_use]
     pub fn charging_profiles_receiver<H: ChargingProfilesReceiver>(mut self, handler: H) -> Self {
         self.check_interface_conflict(&ModuleId::ChargingProfiles, InterfaceRole::Receiver);
-        let prefix = self.receiver_prefix();
         let handler = Arc::new(handler);
-        self.mounted.add(ModuleId::ChargingProfiles, InterfaceRole::Receiver);
+        let at = self.endpoint(ModuleId::ChargingProfiles, InterfaceRole::Receiver);
         let get_one = Arc::clone(&handler);
         let put_one = Arc::clone(&handler);
         let delete_one = handler;
 
         self.router = self.router.route(
-            &receiver_path(prefix.as_deref(), "/chargingprofiles/{session_id}"),
+            &at.path("/{session_id}"),
             get(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             routing: Routing,
                             Path(session_id): Path<String>,
                             Query(q): Query<ActiveProfileQuery>|
                             -> Result<_, OcpiErrorResponse> {
                     let request_ids = ids.0.clone();
-                    let context = context_of(auth, ids, routing, &ModuleId::ChargingProfiles)?;
+                    let context = context_of(auth, here, ids, routing, &ModuleId::ChargingProfiles)?;
                     let response_url = q
                         .response_url
                         .ok_or_else(|| missing_query("response_url"))
@@ -1477,6 +1697,7 @@ impl OcpiRouter {
             )
             .put(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             routing: Routing,
                             Path(session_id): Path<String>,
@@ -1484,7 +1705,7 @@ impl OcpiRouter {
                     crate::v2_3_0::charging_profiles::SetChargingProfile,
                 >|
                             -> Result<_, OcpiErrorResponse> {
-                    let context = context_of(auth, ids, routing, &ModuleId::ChargingProfiles)?;
+                    let context = context_of(auth, here, ids, routing, &ModuleId::ChargingProfiles)?;
                     let ids = context.ids.clone();
                     put_one
                         .set_charging_profile(session_id, request, context)
@@ -1495,13 +1716,14 @@ impl OcpiRouter {
             )
             .delete(
                 async move |auth: Auth,
+                            here: Here,
                             ids: Ids,
                             routing: Routing,
                             Path(session_id): Path<String>,
                             Query(q): Query<ActiveProfileQuery>|
                             -> Result<_, OcpiErrorResponse> {
                     let request_ids = ids.0.clone();
-                    let context = context_of(auth, ids, routing, &ModuleId::ChargingProfiles)?;
+                    let context = context_of(auth, here, ids, routing, &ModuleId::ChargingProfiles)?;
                     let response_url = q
                         .response_url
                         .ok_or_else(|| missing_query("response_url"))
@@ -1526,7 +1748,7 @@ impl OcpiRouter {
     pub fn charging_profiles_sender<H: ChargingProfilesSender>(mut self, handler: H) -> Self {
         self.check_interface_conflict(&ModuleId::ChargingProfiles, InterfaceRole::Sender);
         let handler = Arc::new(handler);
-        self.mounted.add(ModuleId::ChargingProfiles, InterfaceRole::Sender);
+        let at = self.endpoint(ModuleId::ChargingProfiles, InterfaceRole::Sender);
         let active = Arc::clone(&handler);
         let set = Arc::clone(&handler);
         let clear = Arc::clone(&handler);
@@ -1535,9 +1757,10 @@ impl OcpiRouter {
         self.router = self
             .router
             .route(
-                "/chargingprofiles/result/active/{unique_id}",
+                &at.path("/result/active/{unique_id}"),
                 post(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path(unique_id): Path<String>,
@@ -1545,7 +1768,7 @@ impl OcpiRouter {
                         crate::v2_3_0::charging_profiles::ActiveChargingProfileResult,
                     >|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::ChargingProfiles)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::ChargingProfiles)?;
                         let ids = context.ids.clone();
                         active
                             .active_charging_profile_result(unique_id, result, context)
@@ -1556,9 +1779,10 @@ impl OcpiRouter {
                 ),
             )
             .route(
-                "/chargingprofiles/result/set/{unique_id}",
+                &at.path("/result/set/{unique_id}"),
                 post(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path(unique_id): Path<String>,
@@ -1566,7 +1790,7 @@ impl OcpiRouter {
                         crate::v2_3_0::charging_profiles::ChargingProfileResult,
                     >|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::ChargingProfiles)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::ChargingProfiles)?;
                         let ids = context.ids.clone();
                         set.charging_profile_result(unique_id, result, context)
                             .await
@@ -1576,9 +1800,10 @@ impl OcpiRouter {
                 ),
             )
             .route(
-                "/chargingprofiles/result/clear/{unique_id}",
+                &at.path("/result/clear/{unique_id}"),
                 post(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path(unique_id): Path<String>,
@@ -1586,7 +1811,7 @@ impl OcpiRouter {
                         crate::v2_3_0::charging_profiles::ClearProfileResult,
                     >|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::ChargingProfiles)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::ChargingProfiles)?;
                         let ids = context.ids.clone();
                         clear
                             .clear_profile_result(unique_id, result, context)
@@ -1597,9 +1822,10 @@ impl OcpiRouter {
                 ),
             )
             .route(
-                "/chargingprofiles/{session_id}",
+                &at.path("/{session_id}"),
                 put(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path(session_id): Path<String>,
@@ -1607,7 +1833,7 @@ impl OcpiRouter {
                         crate::v2_3_0::charging_profiles::ActiveChargingProfile,
                     >|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::ChargingProfiles)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::ChargingProfiles)?;
                         let ids = context.ids.clone();
                         pushed
                             .put_active_charging_profile(session_id, profile, context)
@@ -1625,7 +1851,7 @@ impl OcpiRouter {
     pub fn payments_sender<H: PaymentsSender>(mut self, handler: H) -> Self {
         self.check_interface_conflict(&ModuleId::Payments, InterfaceRole::Sender);
         let handler = Arc::new(handler);
-        self.mounted.add(ModuleId::Payments, InterfaceRole::Sender);
+        let at = self.endpoint(ModuleId::Payments, InterfaceRole::Sender);
         let list = Arc::clone(&handler);
         let one = Arc::clone(&handler);
         let put_one = Arc::clone(&handler);
@@ -1638,15 +1864,16 @@ impl OcpiRouter {
         self.router = self
             .router
             .route(
-                "/payments/terminals",
+                &at.path("/terminals"),
                 get(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 PageParams(query): PageParams,
                                 State(state): State<Arc<OcpiState>>|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::Payments)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Payments)?;
                         let ids = context.ids.clone();
                         list.terminals(query, context)
                             .await
@@ -1658,15 +1885,16 @@ impl OcpiRouter {
             // A static segment beats a capture at the same position, so this stays reachable
             // even though `/payments/terminals/{terminal_id}` also matches it.
             .route(
-                "/payments/terminals/activate",
+                &at.path("/terminals/activate"),
                 post(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 body: axum::body::Bytes|
                                 -> Result<_, OcpiErrorResponse> {
                         let request_ids = ids.0.clone();
-                        let context = context_of(auth, ids, routing, &ModuleId::Payments)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Payments)?;
                         // Deliberately not `OcpiPatch`: this is a POST carrying a partial
                         // object, not an RFC 7396 merge patch, so the rule that a PATCH must
                         // carry `last_updated` does not apply to it.
@@ -1681,14 +1909,15 @@ impl OcpiRouter {
                 ),
             )
             .route(
-                "/payments/terminals/{terminal_id}",
+                &at.path("/terminals/{terminal_id}"),
                 get(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path(terminal_id): Path<String>|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::Payments)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Payments)?;
                         let ids = context.ids.clone();
                         one.terminal(terminal_id, context)
                             .await
@@ -1698,12 +1927,13 @@ impl OcpiRouter {
                 )
                 .put(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path(terminal_id): Path<String>,
                                 OcpiJson(terminal): OcpiJson<crate::v2_3_0::payments::Terminal>|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::Payments)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Payments)?;
                         let ids = context.ids.clone();
                         put_one
                             .put_terminal(terminal_id, terminal, context)
@@ -1714,12 +1944,13 @@ impl OcpiRouter {
                 )
                 .patch(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path(terminal_id): Path<String>,
                                 OcpiPatch(patch): OcpiPatch<crate::v2_3_0::payments::Terminal>|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::Payments)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Payments)?;
                         let ids = context.ids.clone();
                         patch_one
                             .patch_terminal(terminal_id, patch, context)
@@ -1730,14 +1961,15 @@ impl OcpiRouter {
                 ),
             )
             .route(
-                "/payments/terminals/{terminal_id}/deactivate",
+                &at.path("/terminals/{terminal_id}/deactivate"),
                 post(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path(terminal_id): Path<String>|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::Payments)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Payments)?;
                         let ids = context.ids.clone();
                         deactivate
                             .deactivate_terminal(terminal_id, context)
@@ -1748,15 +1980,16 @@ impl OcpiRouter {
                 ),
             )
             .route(
-                "/payments/financial-advice-confirmations",
+                &at.path("/financial-advice-confirmations"),
                 get(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 PageParams(query): PageParams,
                                 State(state): State<Arc<OcpiState>>|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::Payments)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Payments)?;
                         let ids = context.ids.clone();
                         fac_list
                             .financial_advice_confirmations(query, context)
@@ -1767,14 +2000,15 @@ impl OcpiRouter {
                 ),
             )
             .route(
-                "/payments/financial-advice-confirmations/{id}",
+                &at.path("/financial-advice-confirmations/{id}"),
                 get(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path(id): Path<String>|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::Payments)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Payments)?;
                         let ids = context.ids.clone();
                         fac_one
                             .financial_advice_confirmation(id, context)
@@ -1794,9 +2028,8 @@ impl OcpiRouter {
     #[must_use]
     pub fn payments_receiver<H: PaymentsReceiver>(mut self, handler: H) -> Self {
         self.check_interface_conflict(&ModuleId::Payments, InterfaceRole::Receiver);
-        let prefix = self.receiver_prefix();
         let handler = Arc::new(handler);
-        self.mounted.add(ModuleId::Payments, InterfaceRole::Receiver);
+        let at = self.endpoint(ModuleId::Payments, InterfaceRole::Receiver);
         let get_terminal = Arc::clone(&handler);
         let post_terminal = Arc::clone(&handler);
         let get_fac = Arc::clone(&handler);
@@ -1805,14 +2038,15 @@ impl OcpiRouter {
         self.router = self
             .router
             .route(
-                &receiver_path(prefix.as_deref(), "/payments/terminals"),
+                &at.path("/terminals"),
                 post(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 OcpiJson(terminal): OcpiJson<crate::v2_3_0::payments::Terminal>|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::Payments)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Payments)?;
                         let ids = context.ids.clone();
                         post_terminal
                             .post_terminal(terminal, context)
@@ -1823,14 +2057,15 @@ impl OcpiRouter {
                 ),
             )
             .route(
-                &receiver_path(prefix.as_deref(), "/payments/terminals/{terminal_id}"),
+                &at.path("/terminals/{terminal_id}"),
                 get(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path(terminal_id): Path<String>|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::Payments)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Payments)?;
                         let ids = context.ids.clone();
                         get_terminal
                             .terminal(terminal_id, context)
@@ -1841,16 +2076,17 @@ impl OcpiRouter {
                 ),
             )
             .route(
-                &receiver_path(prefix.as_deref(), "/payments/financial-advice-confirmations"),
+                &at.path("/financial-advice-confirmations"),
                 post(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 OcpiJson(confirmation): OcpiJson<
                         crate::v2_3_0::payments::FinancialAdviceConfirmation,
                     >|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::Payments)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Payments)?;
                         let ids = context.ids.clone();
                         post_fac
                             .post_financial_advice_confirmation(confirmation, context)
@@ -1861,14 +2097,15 @@ impl OcpiRouter {
                 ),
             )
             .route(
-                &receiver_path(prefix.as_deref(), "/payments/financial-advice-confirmations/{id}"),
+                &at.path("/financial-advice-confirmations/{id}"),
                 get(
                     async move |auth: Auth,
+                                here: Here,
                                 ids: Ids,
                                 routing: Routing,
                                 Path(id): Path<String>|
                                 -> Result<_, OcpiErrorResponse> {
-                        let context = context_of(auth, ids, routing, &ModuleId::Payments)?;
+                        let context = context_of(auth, here, ids, routing, &ModuleId::Payments)?;
                         let ids = context.ids.clone();
                         get_fac
                             .financial_advice_confirmation(id, context)
@@ -1883,38 +2120,37 @@ impl OcpiRouter {
 
     /// Finishes the router.
     ///
-    /// The `/versions` and version-details endpoints are added automatically and describe exactly
-    /// what was mounted.
+    /// `/versions` and each version's details are added automatically and describe exactly what
+    /// was mounted.
+    ///
     /// # Panics
     ///
-    /// Panics when the router publishes a version this build cannot translate the canonical model
-    /// into — today, anything other than 2.3.0 or 2.2.1. Handlers are written against
-    /// [`v2_3_0`](crate::v2_3_0), so a router that advertised OCPI 2.1.1 would answer a partner
-    /// with objects in a shape that version does not have; better a message at start-up than an
-    /// invoice built from it.
+    /// Panics on a configuration that could only fail later, in front of a partner:
+    ///
+    /// * a served version this build cannot translate the canonical model into;
+    /// * OCPI 2.1.1 among the versions without [`serve_2_1_1_as`](Self::serve_2_1_1_as);
+    /// * a translated version with both interfaces of a module mounted and no
+    ///   [`ServerConfig::receiver_path_prefix`], so the edge could not tell which object a body
+    ///   is.
     pub fn build(self) -> Router {
+        for version in &self.versions {
+            assert!(
+                crate::convert::wire::bridgeable(&crate::CANONICAL_VERSION, version),
+                "this build cannot serve OCPI {version}: the handler traits speak the canonical {} model \
+                 and there are no conversions between the two. Serve a version this build can translate \
+                 (enable its Cargo feature), or the canonical one.",
+                crate::CANONICAL_VERSION,
+            );
+        }
         assert!(
-            crate::convert::wire::bridgeable(&crate::CANONICAL_VERSION, &self.version),
-            "this build cannot serve OCPI {}: the handler traits speak the canonical {} model and \
-             there are no conversions between the two, so every response would be in a shape {} \
-             does not define. Mount a version this build can translate, or serve the canonical \
-             one.",
-            self.version,
-            crate::CANONICAL_VERSION,
-            self.version,
+            self.legacy.is_some() || !self.versions.contains(&VersionNumber::V2_1_1),
+            "OCPI 2.1.1 documents do not say who owns them or which role a party holds; say who this \
+             party is towards 2.1.1 partners with OcpiRouter::serve_2_1_1_as",
         );
-        let bridging = self.version != crate::CANONICAL_VERSION;
-        if bridging {
-            // The translating middleware sees a path, not a route, so the only thing that tells
-            // it which interface a request addressed is the receiver prefix. Without one, both
-            // interfaces of a module are mounted at the same shape and it would have to guess —
-            // and a wrong guess translates a body with the other interface's rules, or skips the
-            // translation and hands a 2.2.1 document to a handler written against 2.3.0. Neither
-            // fails loudly, so the combination is refused here instead.
-            //
-            // This is a superset of `check_interface_conflict`, which only covers the modules
-            // whose two interfaces have the same *path arity*; version bridging cannot tell them
-            // apart for any module.
+        if self.versions.iter().any(|v| *v != crate::CANONICAL_VERSION) {
+            // The edge sees a path, not a route, so the receiver prefix is what tells it which
+            // interface a request addressed. Without one it would translate some bodies with the
+            // other interface's rules, and neither fails loudly.
             let doubled: Vec<String> = self
                 .mounted
                 .all()
@@ -1925,62 +2161,113 @@ impl OcpiRouter {
                 .map(|(module, _)| module.to_string())
                 .collect();
             assert!(
-                self.config.receiver_path_prefix.is_some() || doubled.is_empty(),
-                "a router published as OCPI {} translates every body at the edge, and it \
-                 recognises a Receiver request by ServerConfig::receiver_path_prefix. With no \
-                 prefix and both interfaces of {} mounted, it cannot tell the two apart, so it \
-                 would translate some bodies with the wrong object's rules. Set a \
+                self.config.receiver_prefix().is_some() || doubled.is_empty(),
+                "a router serving a version other than OCPI {} translates every body at the edge, and \
+                 it recognises a Receiver request by ServerConfig::receiver_path_prefix. With no prefix \
+                 and both interfaces of {} mounted, it cannot tell the two apart. Set a \
                  receiver_path_prefix, or build one router per interface role.",
-                self.version,
+                crate::CANONICAL_VERSION,
                 doubled.join(", "),
             );
         }
-        let state = Arc::new(OcpiState {
-            tokens: self.tokens,
-            config: self.config,
-            base_url: self.base_url,
-            mounted: self.mounted,
-            version: self.version,
-        });
-        let details_state = Arc::clone(&state);
-        let versions_state = Arc::clone(&state);
 
-        let mut router = self
-            .router
-            .route(
-                "/",
-                get(async move |auth: Auth, ids: Ids| -> Result<_, OcpiErrorResponse> {
-                    let context = context_of(auth, ids, Routing(None), &ModuleId::Versions)?;
-                    let ids = context.ids.clone();
-                    Ok(OcpiReply::ok(details_state.version_details()).with_ids(ids))
-                }),
-            )
+        let serves_legacy = self.versions.contains(&VersionNumber::V2_1_1);
+        let state_for = |version: &VersionNumber, base_url: Url| {
+            let mut config = self.config.clone();
+            // OCPI 2.1.1 predates the Base64 rule; `/versions` is read before the version is known.
+            config.quirks.accept_unencoded_token |=
+                *version == VersionNumber::V2_1_1 || (serves_legacy && base_url == self.root);
+            Arc::new(OcpiState {
+                tokens: Arc::clone(&self.tokens),
+                config,
+                base_url,
+                mounted: self.mounted.clone(),
+                version: version.clone(),
+                legacy: (*version == VersionNumber::V2_1_1).then(|| self.legacy.clone()).flatten(),
+            })
+        };
+
+        let listed: Vec<crate::v2_3_0::versions::Version> = self
+            .versions
+            .iter()
+            .map(|v| crate::v2_3_0::versions::Version::new(v.clone(), self.root.join(v.as_str())))
+            .collect();
+        let mut app = Router::new()
             .route(
                 "/versions",
                 get(async move |auth: Auth, ids: Ids| -> Result<_, OcpiErrorResponse> {
-                    let context = context_of(auth, ids, Routing(None), &ModuleId::Versions)?;
-                    let ids = context.ids.clone();
-                    let versions = vec![crate::v2_3_0::versions::Version::new(
-                        versions_state.version.clone(),
-                        versions_state.base_url.clone(),
-                    )];
-                    Ok(OcpiReply::ok(versions).with_ids(ids))
+                    auth.0
+                        .check_scope(&ModuleId::Versions)
+                        .map_err(|e| OcpiErrorResponse::new(e).with_ids(ids.0.clone()))?;
+                    Ok(OcpiReply::ok(listed.clone()).with_ids(ids.0))
                 }),
             )
-            .with_state(Arc::clone(&state));
-        // Only when it has work to do: on a canonical router nothing is buffered or re-encoded.
-        if bridging {
-            router = router.layer(axum::middleware::from_fn_with_state(state, super::bridge::translate));
+            .with_state(state_for(&crate::CANONICAL_VERSION, self.root.clone()));
+
+        for version in &self.versions {
+            let state = state_for(version, self.root.join(version.as_str()));
+            let details = Arc::clone(&state);
+            let served = self
+                .router
+                .clone()
+                .route(
+                    "/",
+                    get(async move |auth: Auth, here: Here, ids: Ids| -> Result<_, OcpiErrorResponse> {
+                        let context = context_of(auth, here, ids, Routing(None), &ModuleId::Versions)?;
+                        Ok(OcpiReply::ok(details.wire_details()).with_ids(context.ids))
+                    }),
+                )
+                .with_state(Arc::clone(&state))
+                .layer(axum::middleware::from_fn_with_state(state, super::bridge::edge));
+            app = app.nest(&format!("/{version}"), served);
         }
-        router
+        app
     }
 }
 
-/// The path a Receiver route is mounted at, applying [`ServerConfig::receiver_path_prefix`].
-fn receiver_path(prefix: Option<&str>, suffix: &str) -> String {
+impl OcpiState {
+    /// The version details as this version writes them: without `role` in OCPI 2.1.1.
+    fn wire_details(&self) -> serde_json::Value {
+        let details = self.version_details();
+        #[cfg(feature = "v2_1_1")]
+        if self.version == VersionNumber::V2_1_1 {
+            use crate::v2_1_1::versions::{Endpoint, VersionDetails};
+            let endpoints =
+                details.endpoints.into_iter().map(|e| Endpoint::new(e.identifier, e.url)).collect();
+            let legacy = VersionDetails {
+                version: details.version,
+                endpoints,
+                extensions: crate::types::Extensions::default(),
+            };
+            return serde_json::to_value(legacy).unwrap_or_default();
+        }
+        serde_json::to_value(details).unwrap_or_default()
+    }
+}
+
+/// Where an interface lives below the base URL: the one rule both the routes and the version
+/// details are built from, so a route can never sit somewhere other than where it is advertised.
+///
+/// A Receiver interface is published under [`ServerConfig::receiver_path_prefix`] when there is
+/// one; everything else, and every interface of a router with no prefix, sits at `/{module}`.
+fn endpoint_path(prefix: Option<&str>, module: &ModuleId, role: InterfaceRole) -> String {
+    debug_assert!(prefix.is_none_or(|p| !p.is_empty() && !p.starts_with('/') && !p.ends_with('/')));
     match prefix {
-        Some(prefix) => format!("/{}{suffix}", prefix.trim_matches('/')),
-        None => suffix.to_owned(),
+        Some(prefix) if role == InterfaceRole::Receiver => format!("/{prefix}/{module}"),
+        _ => format!("/{module}"),
+    }
+}
+
+/// One mounted interface, as [`OcpiRouter::endpoint`] recorded it. Its routes are written relative
+/// to it, so none can name a path outside the URL the version details give for it.
+struct Endpoint(String);
+
+impl Endpoint {
+    /// The route `below` this interface's endpoint: `""` for the endpoint itself, else a path
+    /// starting with `/`.
+    fn path(&self, below: &str) -> String {
+        debug_assert!(below.is_empty() || below.starts_with('/'), "{below:?} is not below an endpoint");
+        format!("{}{below}", self.0)
     }
 }
 
@@ -2048,10 +2335,17 @@ pub struct CallbackUrls {
 }
 
 impl CallbackUrls {
-    /// Callback URLs under `base_url`, which must be the URL this party's router is published at.
+    /// Callback URLs under `base_url`: the URL of the version details the peer registered with,
+    /// `{root}/{version}`.
     #[must_use]
     pub const fn new(base_url: Url) -> Self {
         Self { base: base_url }
+    }
+
+    /// Callback URLs for a router published under `root`, in the version agreed with the peer.
+    #[must_use]
+    pub fn for_version(root: &Url, version: &VersionNumber) -> Self {
+        Self { base: root.join(version.as_str()) }
     }
 
     /// The base URL these callbacks are built from.
@@ -2125,17 +2419,57 @@ fn page_reply<T: crate::types::Validate>(page: Page<T>, state: &Arc<OcpiState>) 
 /// Builds the handler context, enforcing the `CREDENTIALS_TOKEN_A` scope rule.
 fn context_of(
     Auth(peer): Auth,
+    Here { endpoint, lossy }: Here,
     Ids(ids): Ids,
     Routing(routing): Routing,
     module: &ModuleId,
 ) -> Result<RequestContext, OcpiErrorResponse> {
     peer.check_scope(module).map_err(|e| OcpiErrorResponse::new(e).with_ids(ids.clone()))?;
-    Ok(RequestContext { peer, ids, routing })
+    Ok(RequestContext { peer, ids, routing, endpoint, lossy })
+}
+
+/// What the edge knows about a request: the advertised URL of the endpoint it arrived at, for
+/// [`RequestContext::endpoint`], and what translating its body cost.
+///
+/// The URL is read from the path with the classification the edge translation uses, and turned
+/// into a URL with [`endpoint_path`] — the rule the routes were mounted with — so it is the URL
+/// the version details list for that interface.
+struct Here {
+    endpoint: Url,
+    lossy: crate::convert::Lossy,
+}
+
+impl axum::extract::FromRequestParts<Arc<OcpiState>> for Here {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut http::request::Parts,
+        state: &Arc<OcpiState>,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self {
+            endpoint: state.endpoint_url(parts.uri.path()),
+            lossy: parts.extensions.remove::<crate::convert::Lossy>().unwrap_or_default(),
+        })
+    }
+}
+
+impl OcpiState {
+    /// The advertised URL of the endpoint `path` addresses; the base URL for the version details.
+    fn endpoint_url(&self, path: &str) -> Url {
+        match self.endpoint_of(path) {
+            Some((module, role, _)) if self.mounted.contains(&module, role) => {
+                self.base_url.join(&endpoint_path(self.config.receiver_prefix(), &module, role))
+            }
+            // `/versions` and the version details are not interfaces of a module.
+            _ => self.base_url.join(path),
+        }
+    }
 }
 
 /// Builds the context for a client-owned-object URL, enforcing the ownership rule as well.
 fn owned_context(
     auth: Auth,
+    here: Here,
     ids: Ids,
     routing: Routing,
     module: &ModuleId,
@@ -2143,7 +2477,7 @@ fn owned_context(
     party_id: &str,
 ) -> Result<(RequestContext, PartyRef), OcpiErrorResponse> {
     let request_ids = ids.0.clone();
-    let context = context_of(auth, ids, routing, module)?;
+    let context = context_of(auth, here, ids, routing, module)?;
     let Owner(owner) = Owner::from_path(country_code, party_id)
         .map_err(|e| OcpiErrorResponse::new(e).with_ids(request_ids.clone()))?;
     context.peer.check_ownership(&owner).map_err(|e| OcpiErrorResponse::new(e).with_ids(request_ids))?;
@@ -2240,11 +2574,103 @@ mod tests {
 
     fn router(config: ServerConfig) -> OcpiRouter {
         OcpiRouter::new(
-            VersionNumber::V2_3_0,
-            Url::new("https://cpo.example.com/ocpi/cpo/2.3.0").expect("a valid URL"),
+            Url::new("https://cpo.example.com/ocpi/cpo").expect("a valid URL"),
             Arc::new(super::super::InMemoryTokenStore::new()),
         )
         .with_config(config)
+    }
+
+    #[test]
+    fn a_receiver_interface_lives_under_the_prefix_and_nothing_else_does() {
+        use InterfaceRole::{Receiver, Sender};
+        let commands = ModuleId::Commands;
+        for (configured, at) in [("receiver", "receiver"), ("/emsp/", "emsp"), ("ocpi/in", "ocpi/in")] {
+            let config = ServerConfig::default().with_receiver_path_prefix(configured);
+            assert_eq!(config.receiver_prefix(), Some(at));
+            let prefix = config.receiver_prefix();
+            assert_eq!(endpoint_path(prefix, &commands, Receiver), format!("/{at}/commands"));
+            assert_eq!(endpoint_path(prefix, &commands, Sender), "/commands");
+        }
+        for configured in ["", "/", "//"] {
+            let config = ServerConfig::default().with_receiver_path_prefix(configured);
+            assert_eq!(config.receiver_prefix(), None, "{configured:?}");
+        }
+        assert_eq!(endpoint_path(None, &commands, Receiver), "/commands");
+    }
+
+    struct Commands;
+
+    impl CommandsReceiver for Commands {
+        async fn command(
+            &self,
+            _command: crate::v2_3_0::commands::Command,
+            _context: RequestContext,
+        ) -> super::super::Handled<crate::v2_3_0::commands::CommandResponse> {
+            unreachable!("never called: only the advertisement is under test")
+        }
+    }
+
+    impl CommandsSender for Commands {
+        async fn command_result(
+            &self,
+            _unique_id: String,
+            _result: crate::v2_3_0::commands::CommandResult,
+            _context: RequestContext,
+        ) -> super::super::Handled<()> {
+            unreachable!("never called: only the advertisement is under test")
+        }
+    }
+
+    /// The defect a downstream party found: the Commands Receiver was advertised under the prefix
+    /// and mounted without it, so a partner following the version details got a 404.
+    #[test]
+    fn the_commands_receiver_is_advertised_under_the_prefix_and_its_callback_is_not() {
+        let details = router(ServerConfig::default())
+            .commands_receiver(Commands)
+            .commands_sender(Commands)
+            .version_details(&VersionNumber::V2_3_0)
+            .expect("the canonical version is served by default");
+        let url = |role| {
+            details
+                .endpoints
+                .iter()
+                .find(|e| e.identifier == ModuleId::Commands && e.role == role)
+                .map(|e| e.url.as_str().to_owned())
+        };
+        assert_eq!(
+            url(InterfaceRole::Receiver).as_deref(),
+            Some("https://cpo.example.com/ocpi/cpo/2.3.0/receiver/commands")
+        );
+        assert_eq!(
+            url(InterfaceRole::Sender).as_deref(),
+            Some("https://cpo.example.com/ocpi/cpo/2.3.0/commands")
+        );
+        // The Sender endpoint is where `CallbackUrls` writes the `response_url`.
+        let callback = CallbackUrls::new(Url::new("https://cpo.example.com/ocpi/cpo/2.3.0").unwrap())
+            .command_result("START_SESSION", "1");
+        assert!(callback.as_str().starts_with(url(InterfaceRole::Sender).unwrap().as_str()));
+    }
+
+    /// The edge translation recognises an interface by the same rule the router mounts it with,
+    /// so a request is translated with the rules of the interface it actually addressed.
+    #[test]
+    fn the_edge_translation_classifies_each_commands_route_as_the_interface_it_was_mounted_for() {
+        let r = router(ServerConfig::default()).commands_receiver(Commands).commands_sender(Commands);
+        let state = OcpiState {
+            tokens: r.tokens,
+            config: r.config,
+            base_url: r.root.join("2.2.1"),
+            mounted: r.mounted,
+            version: VersionNumber::V2_2_1,
+            legacy: None,
+        };
+        let receiver = state.endpoint_of("/receiver/commands/START_SESSION").unwrap();
+        assert_eq!((receiver.0, receiver.1), (ModuleId::Commands, InterfaceRole::Receiver));
+        let sender = state.endpoint_of("/commands/START_SESSION/1").unwrap();
+        assert_eq!(
+            (sender.0, sender.1, sender.2.as_str()),
+            (ModuleId::Commands, InterfaceRole::Sender, "START_SESSION/1")
+        );
     }
 
     /// The ambiguity does not care which interface was mounted first, so neither may the check.
@@ -2297,10 +2723,10 @@ mod tests {
                 None => ServerConfig::default().one_router_per_role(),
             };
             let mut r = OcpiRouter::new(
-                version,
-                Url::new("https://cpo.example.com/ocpi/cpo/x").expect("a valid URL"),
+                Url::new("https://cpo.example.com/ocpi/cpo").expect("a valid URL"),
                 Arc::new(super::super::InMemoryTokenStore::new()),
             )
+            .versions([version])
             .with_config(config);
             // Tokens is not path-ambiguous, so nothing else refuses this combination.
             r.mounted.add(ModuleId::Tokens, InterfaceRole::Sender);
@@ -2313,6 +2739,43 @@ mod tests {
         assert!(
             build(VersionNumber::V2_3_0, None).is_ok(),
             "a canonical router translates nothing, so it never had this problem",
+        );
+    }
+
+    /// OCPI 2.1.1 lists one endpoint per module: the interface the declared role serves.
+    #[test]
+    fn a_2_1_1_partner_is_shown_one_endpoint_per_module_for_the_role_this_party_holds() {
+        use crate::v2_3_0::types::Role;
+        let party = crate::types::PartyRef::new("NL", "TNM").unwrap();
+        let listed = |role| {
+            let details = router(ServerConfig::default())
+                .serve_2_1_1_as(PartyRole::new(party.clone(), role))
+                .commands_receiver(Commands)
+                .commands_sender(Commands)
+                .version_details(&VersionNumber::V2_1_1)
+                .expect("2.1.1 is served");
+            details.endpoints.iter().map(|e| e.url.as_str().to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(listed(Role::Cpo), ["https://cpo.example.com/ocpi/cpo/2.1.1/receiver/commands"]);
+        assert_eq!(listed(Role::Emsp), ["https://cpo.example.com/ocpi/cpo/2.1.1/commands"]);
+    }
+
+    #[test]
+    fn a_router_refuses_to_start_with_a_version_it_cannot_serve() {
+        let build = |r: OcpiRouter| std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || r.build()));
+        assert!(build(router(ServerConfig::default()).versions([VersionNumber::V2_2])).is_err());
+        assert!(
+            build(router(ServerConfig::default()).versions([VersionNumber::V2_1_1])).is_err(),
+            "2.1.1 needs to be told who this party is"
+        );
+        let us = PartyRole::new(
+            crate::types::PartyRef::new("NL", "TNM").unwrap(),
+            crate::v2_3_0::types::Role::Cpo,
+        );
+        assert_eq!(
+            build(router(ServerConfig::default()).serve_2_1_1_as(us)).is_ok(),
+            cfg!(feature = "v2_1_1"),
+            "served exactly when the build has the 2.1.1 model",
         );
     }
 

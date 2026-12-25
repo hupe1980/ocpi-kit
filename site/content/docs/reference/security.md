@@ -20,6 +20,24 @@ beyond that. The gap between "little" and "nothing" is where the interesting fai
   usable only on `credentials` and `versions`. Using it anywhere else is a 401, as the
   specification requires.
 
+## What reaches your logs
+
+An OCPI object URL ends in identifiers, and a Tokens URL in a card uid: `tokens/{uid}/authorize`,
+`tokens/{country}/{party}/{uid}`. The client therefore shows a URL only **up to the module
+endpoint** — `https://emsp.example.com/ocpi/2.3.0/tokens/…` — in the `url.full` span field, in its
+retry log line and in `UrlRefused`, `NotFound` and `MethodNotAllowed`. A redirect target is shown by
+its origin alone. A query string is never shown. The request and correlation IDs are what you find
+a request by.
+
+## A partner calls the version it registered
+
+A router that serves several versions reads a request body in the shape of the version whose
+endpoint was called. So a functional request from a platform registered in another version is
+refused with `2001`, naming both, before translation and before your handler. An OCPI 2.1.1
+partner's objects name no owner: the owner is the authenticated platform's own party and the role
+the router was told it speaks in, never anything in the request. A token that is not Base64 is
+accepted only where 2.1.1 is spoken: on its endpoints and on the shared `/versions`.
+
 ## SSRF: the one that catches everyone
 
 `Credentials.url`, every `Endpoint.url` in a version-details response, and every `response_url` in

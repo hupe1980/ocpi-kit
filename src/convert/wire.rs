@@ -22,10 +22,10 @@
 //! assert_eq!(kind, Some(ObjectKind::Evse));
 //! ```
 //!
-//! Only the 2.2.1 ↔ 2.3.0 crossing exists. OCPI 2.1.1 is modelled and deliberately not bridged:
-//! it has no owner fields on objects, no routing and no `Price`, so carrying an object across that
-//! boundary is a decision about a deployment rather than a translation. [`bridgeable`] is the
-//! single answer to "can this build make this crossing".
+//! 2.2.1 ↔ 2.3.0 needs nothing but the document. A crossing that touches OCPI 2.1.1 also needs the
+//! connection's [`Parties`], because a 2.1.1 object does not say who owns it: use
+//! [`ObjectKind::bridge_with`]. [`bridgeable`] is the single answer to "can this build make this
+//! crossing".
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -33,7 +33,8 @@ use serde_json::Value;
 
 use crate::{InterfaceRole, ModuleId, VersionNumber};
 
-use super::{Converted, Downgrade, Lossy, Upgrade};
+use super::legacy::{self, Parties, PatchField};
+use super::{Converted, Downgrade, Loss, Lossy, Upgrade};
 
 /// Which half of an exchange a document is, for the two endpoints whose request and response
 /// carry different objects.
@@ -67,29 +68,59 @@ pub enum BridgeError {
         /// What `serde` said.
         message: String,
     },
+    /// The crossing touches OCPI 2.1.1 and the connection's parties were not given, or the one
+    /// that owns this object is not known yet.
+    #[error("an OCPI 2.1.1 {kind} does not say who owns it, and the connection's parties are not known")]
+    PartiesRequired {
+        /// The object that needed an owner.
+        kind: ObjectKind,
+    },
+    /// The document cannot be written in the other version without inventing something.
+    #[error("this {kind} cannot be written in the other OCPI version: {pointer}: {reason}")]
+    Refused {
+        /// The object that was to be translated.
+        kind: ObjectKind,
+        /// JSON Pointer to the value that has no counterpart.
+        pointer: String,
+        /// Why.
+        reason: String,
+    },
+}
+
+/// Where a version sits among the ones this build translates between, oldest first.
+fn rank(version: &VersionNumber) -> Option<u8> {
+    match version {
+        VersionNumber::V2_1_1 if cfg!(feature = "v2_1_1") => Some(0),
+        VersionNumber::V2_2_1 => Some(1),
+        VersionNumber::V2_3_0 => Some(2),
+        _ => None,
+    }
 }
 
 /// Whether this build can translate documents between two OCPI versions.
 ///
-/// Today that is exactly the 2.2.1 ↔ 2.3.0 crossing, in both directions, plus the trivial case of
-/// a version to itself. It is a function rather than a constant because the answer depends on the
-/// Cargo features the crate was built with.
+/// True for any two of 2.3.0, 2.2.1 and, with the `v2_1_1` feature, 2.1.1, and for a version to
+/// itself. A crossing that touches 2.1.1 also needs the connection's [`Parties`].
 #[must_use]
 pub fn bridgeable(from: &VersionNumber, to: &VersionNumber) -> bool {
-    if from == to {
-        return true;
-    }
-    matches!(
-        (from, to),
-        (VersionNumber::V2_2_1, VersionNumber::V2_3_0) | (VersionNumber::V2_3_0, VersionNumber::V2_2_1)
-    )
+    from == to || (rank(from).is_some() && rank(to).is_some())
+}
+
+/// Whether a document can be carried between two versions knowing nothing but the document.
+///
+/// False where OCPI 2.1.1 is involved: its objects carry no owner and it has no routing headers,
+/// so a hub cannot relay it.
+#[must_use]
+pub fn bridgeable_without_parties(from: &VersionNumber, to: &VersionNumber) -> bool {
+    from == to || (bridgeable(from, to) && ![from, to].contains(&&VersionNumber::V2_1_1))
 }
 
 /// An OCPI object whose wire format changed between the versions this crate bridges.
 ///
 /// Objects that are byte-identical across versions are deliberately absent: there is nothing to
 /// do to them, and [`ObjectKind::for_endpoint`] returns `None` for the endpoints that carry them
-/// so a caller can forward the bytes untouched.
+/// so a caller can forward the bytes untouched. Two kinds differ only in OCPI 2.1.1; ask
+/// [`ObjectKind::differs`] before buffering a body for them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ObjectKind {
@@ -117,6 +148,10 @@ pub enum ObjectKind {
     StartSession,
     /// The `RESERVE_NOW` command body, which embeds a `Token`.
     ReserveNow,
+    /// The direct answer to a command. The same from 2.2 on; 2.1.1 has no `timeout`.
+    CommandResponse,
+    /// The asynchronous answer to a command, which OCPI 2.1.1 sends as a `CommandResponse`.
+    CommandResult,
 }
 
 impl core::fmt::Display for ObjectKind {
@@ -134,29 +169,27 @@ impl core::fmt::Display for ObjectKind {
             Self::ClientInfo => "ClientInfo",
             Self::StartSession => "StartSession",
             Self::ReserveNow => "ReserveNow",
+            Self::CommandResponse => "CommandResponse",
+            Self::CommandResult => "CommandResult",
         })
     }
 }
 
-/// Generates the per-kind translation from the typed [`Upgrade`]/[`Downgrade`] impls.
+/// Generates the 2.2.1 ↔ 2.3.0 step from the typed [`Upgrade`]/[`Downgrade`] impls.
 macro_rules! bridge_kinds {
     ($($kind:ident => $old:path, $new:path;)*) => {
         impl ObjectKind {
-            fn bridge_one(
-                self,
-                from: &VersionNumber,
-                to: &VersionNumber,
-                value: Value,
-            ) -> Result<Converted<Value>, BridgeError> {
-                use VersionNumber::{V2_2_1, V2_3_0};
-                match (from, to) {
-                    (V2_2_1, V2_3_0) => match self {
-                        $(Self::$kind => up::<$old, $new>(self, value),)*
-                    },
-                    (V2_3_0, V2_2_1) => match self {
-                        $(Self::$kind => down::<$new, $old>(self, value),)*
-                    },
-                    _ => Err(BridgeError::Unsupported { from: from.clone(), to: to.clone() }),
+            fn upgrade(self, value: Value) -> Result<Converted<Value>, BridgeError> {
+                match self {
+                    $(Self::$kind => up::<$old, $new>(self, value),)*
+                    Self::CommandResponse | Self::CommandResult => Ok(Converted::lossless(value)),
+                }
+            }
+
+            fn downgrade(self, value: Value) -> Result<Converted<Value>, BridgeError> {
+                match self {
+                    $(Self::$kind => down::<$new, $old>(self, value),)*
+                    Self::CommandResponse | Self::CommandResult => Ok(Converted::lossless(value)),
                 }
             }
         }
@@ -228,38 +261,236 @@ impl ObjectKind {
     /// # Errors
     ///
     /// Returns [`BridgeError::Unsupported`] when this build has no conversions between the two
-    /// versions, and [`BridgeError::Decode`] when the document is not the object the endpoint is
-    /// supposed to carry.
+    /// versions, [`BridgeError::Decode`] when the document is not the object the endpoint is
+    /// supposed to carry, and [`BridgeError::PartiesRequired`] when either version is OCPI 2.1.1:
+    /// use [`bridge_with`](Self::bridge_with) for those.
     pub fn bridge(
         self,
         from: &VersionNumber,
         to: &VersionNumber,
         value: Value,
     ) -> Result<Converted<Value>, BridgeError> {
+        self.bridge_with(from, to, value, None)
+    }
+
+    /// [`bridge`](Self::bridge), for a connection whose parties are known.
+    ///
+    /// `parties` is read only when one of the versions is OCPI 2.1.1; see
+    /// [`convert::legacy`](super::legacy) for what that crossing assumes, drops and refuses.
+    ///
+    /// # Errors
+    ///
+    /// As [`bridge`](Self::bridge), plus [`BridgeError::Refused`] when the document has no honest
+    /// form in the other version.
+    pub fn bridge_with(
+        self,
+        from: &VersionNumber,
+        to: &VersionNumber,
+        value: Value,
+        parties: Option<&Parties>,
+    ) -> Result<Converted<Value>, BridgeError> {
         if from == to {
             return Ok(Converted::lossless(value));
         }
+        let (Some(source), Some(target)) = (rank(from), rank(to)) else {
+            return Err(BridgeError::Unsupported { from: from.clone(), to: to.clone() });
+        };
         match value {
             Value::Null => Ok(Converted::lossless(Value::Null)),
             Value::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 let mut lossy = Lossy::none();
                 for (index, item) in items.into_iter().enumerate() {
-                    let converted = self.bridge_one(from, to, item)?;
+                    let converted = self.bridge_one(source, target, item, parties)?;
                     lossy.absorb(&format!("/{index}"), converted.lossy);
                     out.push(converted.value);
                 }
                 Ok(Converted::new(Value::Array(out), lossy))
             }
-            other => self.bridge_one(from, to, other),
+            other => self.bridge_one(source, target, other, parties),
         }
     }
 
-    /// The top-level fields of this object whose shape or presence differs between the versions.
+    /// One object, one step at a time: 2.1.1 ↔ 2.2.1 ↔ 2.3.0.
+    fn bridge_one(
+        self,
+        source: u8,
+        target: u8,
+        value: Value,
+        parties: Option<&Parties>,
+    ) -> Result<Converted<Value>, BridgeError> {
+        let legacy = || parties.ok_or(BridgeError::PartiesRequired { kind: self });
+        let mut lossy = Lossy::none();
+        let mut step = |converted: Converted<Value>| {
+            lossy.absorb("", converted.lossy);
+            converted.value
+        };
+        let mut value = value;
+        if source < target {
+            if source == 0 {
+                let parties = legacy()?;
+                self.check_legacy(&value).map_err(|message| BridgeError::Decode {
+                    version: VersionNumber::V2_1_1,
+                    kind: self,
+                    message,
+                })?;
+                value = step(legacy::up(self, value, parties)?);
+            }
+            if target == 2 {
+                value = step(self.upgrade(value)?);
+            }
+        } else {
+            if source == 2 {
+                value = step(self.downgrade(value)?);
+            }
+            if target == 0 {
+                value = step(legacy::down(self, value, legacy()?)?);
+                // What leaves must be an object a 2.1.1 party can decode; a value 2.1.1 does not
+                // define (a newer connector standard) is kept, and reported.
+                let unknown = self.check_legacy(&value).map_err(|reason| BridgeError::Refused {
+                    kind: self,
+                    pointer: String::new(),
+                    reason,
+                })?;
+                for loss in unknown {
+                    lossy.record(loss.pointer, loss.reason);
+                }
+            }
+        }
+        Ok(Converted::new(value, lossy))
+    }
+
+    /// Whether `value` decodes as the OCPI 2.1.1 form of this object.
+    #[cfg(feature = "v2_1_1")]
+    fn check_legacy(self, value: &Value) -> Result<Vec<Loss>, String> {
+        use crate::types::Validate;
+        use crate::v2_1_1 as legacy;
+        fn read<'a, T: serde::Deserialize<'a> + Validate>(value: &'a Value) -> Result<Vec<Loss>, String> {
+            let object = T::deserialize(value).map_err(|e| e.to_string())?;
+            let violations = object.validate().err();
+            Ok(violations
+                .iter()
+                .flat_map(crate::types::Violations::as_slice)
+                .map(|v| Loss {
+                    pointer: v.pointer.clone(),
+                    // The code and not the message, which may quote the document: accounts are logged.
+                    reason: format!("not valid OCPI 2.1.1 ({:?}); kept as it was", v.code),
+                })
+                .collect())
+        }
+        match self {
+            Self::Location => read::<legacy::locations::Location>(value),
+            Self::Evse => read::<legacy::locations::Evse>(value),
+            Self::Connector => read::<legacy::locations::Connector>(value),
+            Self::Session => read::<legacy::sessions::Session>(value),
+            Self::Cdr => read::<legacy::cdrs::Cdr>(value),
+            Self::Tariff => read::<legacy::tariffs::Tariff>(value),
+            Self::Token => read::<legacy::tokens::Token>(value),
+            Self::AuthorizationInfo => read::<legacy::tokens::AuthorizationInfo>(value),
+            Self::Credentials => read::<legacy::credentials::Credentials>(value),
+            Self::StartSession => read::<legacy::commands::StartSession>(value),
+            Self::ReserveNow => read::<legacy::commands::ReserveNow>(value),
+            Self::CommandResponse | Self::CommandResult => read::<legacy::commands::CommandResponse>(value),
+            Self::ClientInfo => Err("OCPI 2.1.1 has no Hub Client Info module".to_owned()),
+        }
+    }
+
+    #[cfg(not(feature = "v2_1_1"))]
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+    fn check_legacy(self, _: &Value) -> Result<Vec<Loss>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Whether this object is written differently in the two versions.
     ///
-    /// Everything else is byte-identical, which is what makes a **merge patch** translatable: a
-    /// patch is not an object, so it cannot go through [`bridge`](Self::bridge), but one writing
-    /// only fields outside this list means the same thing in both versions and crosses unchanged.
+    /// False for the two command answers unless one side is OCPI 2.1.1, so an edge can leave
+    /// their bodies unbuffered between 2.2.1 and 2.3.0.
+    #[must_use]
+    pub fn differs(self, from: &VersionNumber, to: &VersionNumber) -> bool {
+        from != to
+            && (!matches!(self, Self::CommandResponse | Self::CommandResult)
+                || [from, to].contains(&&VersionNumber::V2_1_1))
+    }
+
+    /// Translates a merge patch field by field.
+    ///
+    /// A patch is not an object, so it cannot go through [`bridge`](Self::bridge). A field that
+    /// is the same in both versions crosses unchanged; one that translates on its own — a
+    /// Session's `total_cost`, a field OCPI 2.1.1 names differently — is translated; any other
+    /// refuses the whole patch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BridgeError::Refused`] naming the first field that cannot cross alone. The
+    /// recovery the specification prescribes for a refused `PATCH` is to `GET` the object and
+    /// `PUT` it back.
+    pub fn patch(
+        self,
+        from: &VersionNumber,
+        to: &VersionNumber,
+        patch: Value,
+    ) -> Result<Converted<Value>, BridgeError> {
+        if from == to {
+            return Ok(Converted::lossless(patch));
+        }
+        let (Some(source), Some(target)) = (rank(from), rank(to)) else {
+            return Err(BridgeError::Unsupported { from: from.clone(), to: to.clone() });
+        };
+        let Value::Object(mut fields) = patch else { return Ok(Converted::lossless(patch)) };
+        let mut lossy = Lossy::none();
+        let upward = source < target;
+        // The 2.1.1 step comes first going up and last going down.
+        let steps: &[bool] = match (source.min(target), source.max(target), upward) {
+            (0, 1, _) => &[true],
+            (1, 2, _) => &[false],
+            (_, _, true) => &[true, false],
+            (_, _, false) => &[false, true],
+        };
+        for &legacy_step in steps {
+            let mut out = serde_json::Map::with_capacity(fields.len());
+            for (field, value) in fields {
+                let refuse = || BridgeError::Refused {
+                    kind: self,
+                    pointer: format!("/{field}"),
+                    reason: format!(
+                        "a PATCH cannot carry `{field}` between OCPI {from} and OCPI {to}; send the whole object with \
+                         PUT instead"
+                    ),
+                };
+                if legacy_step {
+                    match legacy::patch_field(self, &field, upward) {
+                        PatchField::Same => out.insert(field, value),
+                        PatchField::Renamed(name) => out.insert(name.to_owned(), value),
+                        PatchField::Translated => {
+                            let (name, value) = legacy::patch_value(self, &field, value, upward, &mut lossy);
+                            out.insert(name, value)
+                        }
+                        PatchField::Refused => return Err(refuse()),
+                    };
+                } else if self == Self::Session && field == "total_cost" && !value.is_null() {
+                    let price = if upward {
+                        up::<crate::v2_2_1::types::Price, crate::v2_3_0::types::Price>(self, value)?
+                    } else {
+                        down::<crate::v2_3_0::types::Price, crate::v2_2_1::types::Price>(self, value)?
+                    };
+                    lossy.absorb("/total_cost", price.lossy);
+                    out.insert(field, price.value);
+                } else if self.divergent_fields().contains(&field.as_str()) && field != "total_cost" {
+                    return Err(refuse());
+                } else {
+                    out.insert(field, value);
+                }
+            }
+            fields = out;
+        }
+        Ok(Converted::new(Value::Object(fields), lossy))
+    }
+
+    /// The top-level fields of this object whose shape or presence differs between 2.2.1 and
+    /// 2.3.0.
+    ///
+    /// Everything else is byte-identical between those two, which is what lets
+    /// [`patch`](Self::patch) pass a field outside this list unchanged.
     ///
     /// Checked against the fixture corpus: every 2.2.1 spec example is carried to 2.3.0 and back,
     /// and no field outside its object's list may move.
@@ -287,17 +518,13 @@ impl ObjectKind {
             Self::ClientInfo => &["role"],
             // A `TokenType` that 2.2.1 does not know keeps its text in a `Custom` variant, so the
             // string on the wire is the same in both versions and nothing here moves.
-            Self::Token | Self::AuthorizationInfo | Self::StartSession | Self::ReserveNow => &[],
+            Self::Token
+            | Self::AuthorizationInfo
+            | Self::StartSession
+            | Self::ReserveNow
+            | Self::CommandResponse
+            | Self::CommandResult => &[],
         }
-    }
-
-    /// Whether a merge patch written against one version means the same thing in the other.
-    ///
-    /// See [`divergent_fields`](Self::divergent_fields).
-    #[must_use]
-    pub fn patch_crosses_unchanged(self, fields: &[&str]) -> bool {
-        let divergent = self.divergent_fields();
-        !fields.iter().any(|f| divergent.contains(f))
     }
 
     /// The object an endpoint carries, or `None` when it is the same in both versions.
@@ -350,11 +577,14 @@ impl ObjectKind {
                     _ => None,
                 },
             },
-            // `CommandResponse` and `CommandResult` are unchanged; only two of the five request
-            // bodies carry a Token.
-            ModuleId::Commands if payload == Payload::Request => match segments.first() {
-                Some(&"START_SESSION") => Some(Self::StartSession),
-                Some(&"RESERVE_NOW") => Some(Self::ReserveNow),
+            // The request bodies arrive on the Receiver interface and two of the five carry a
+            // Token; its answer is a `CommandResponse`. The Sender interface's
+            // `{command}/{unique_id}` takes the asynchronous `CommandResult`, whatever the command.
+            ModuleId::Commands => match (payload, owned, segments.first()) {
+                (Payload::Request, true, Some(&"START_SESSION")) => Some(Self::StartSession),
+                (Payload::Request, true, Some(&"RESERVE_NOW")) => Some(Self::ReserveNow),
+                (Payload::Response, true, Some(_)) => Some(Self::CommandResponse),
+                (Payload::Request, false, Some(_)) => Some(Self::CommandResult),
                 _ => None,
             },
             ModuleId::Credentials => segments.is_empty().then_some(Self::Credentials),
@@ -414,12 +644,23 @@ mod tests {
     #[test]
     fn a_crossing_this_build_cannot_make_is_refused_rather_than_guessed_at() {
         let error = ObjectKind::Location
-            .bridge(&VersionNumber::V2_1_1, &VersionNumber::V2_3_0, location_2_2_1())
+            .bridge(&VersionNumber::V2_2, &VersionNumber::V2_3_0, location_2_2_1())
             .unwrap_err();
         assert!(matches!(error, BridgeError::Unsupported { .. }), "{error}");
-        assert!(!bridgeable(&VersionNumber::V2_1_1, &VersionNumber::V2_3_0));
+        assert!(!bridgeable(&VersionNumber::V2_2, &VersionNumber::V2_3_0));
         assert!(bridgeable(&VersionNumber::V2_2_1, &VersionNumber::V2_3_0));
         assert!(bridgeable(&VersionNumber::V2_1_1, &VersionNumber::V2_1_1));
+    }
+
+    #[cfg(feature = "v2_1_1")]
+    #[test]
+    fn a_2_1_1_document_crosses_only_when_told_whose_it_is() {
+        assert!(bridgeable(&VersionNumber::V2_1_1, &VersionNumber::V2_3_0));
+        assert!(!bridgeable_without_parties(&VersionNumber::V2_1_1, &VersionNumber::V2_3_0));
+        let error = ObjectKind::Location
+            .bridge(&VersionNumber::V2_1_1, &VersionNumber::V2_3_0, json!({"id": "LOC1"}))
+            .unwrap_err();
+        assert!(matches!(error, BridgeError::PartiesRequired { .. }), "{error}");
     }
 
     #[test]
@@ -470,14 +711,28 @@ mod tests {
         assert_eq!(authorize(Payload::Request), None);
         assert_eq!(authorize(Payload::Response), Some(ObjectKind::AuthorizationInfo));
 
-        // A command's response is a `CommandResponse`, which is unchanged.
+        // A command's response is a `CommandResponse`, which differs only in OCPI 2.1.1.
         let command = |name: &str, payload| {
             ObjectKind::for_endpoint(&ModuleId::Commands, InterfaceRole::Receiver, name, payload)
         };
         assert_eq!(command("START_SESSION", Payload::Request), Some(ObjectKind::StartSession));
         assert_eq!(command("RESERVE_NOW", Payload::Request), Some(ObjectKind::ReserveNow));
         assert_eq!(command("STOP_SESSION", Payload::Request), None);
-        assert_eq!(command("START_SESSION", Payload::Response), None);
+        assert_eq!(command("START_SESSION", Payload::Response), Some(ObjectKind::CommandResponse));
+
+        // The result of a command posted to the Sender's callback is a `CommandResult`; its path
+        // names the command it answers, not the object it carries.
+        for name in ["START_SESSION/1234", "RESERVE_NOW/1234"] {
+            assert_eq!(
+                ObjectKind::for_endpoint(&ModuleId::Commands, InterfaceRole::Sender, name, Payload::Request),
+                Some(ObjectKind::CommandResult),
+                "{name}"
+            );
+        }
+        let (old, new, legacy) = (VersionNumber::V2_2_1, VersionNumber::V2_3_0, VersionNumber::V2_1_1);
+        assert!(!ObjectKind::CommandResult.differs(&old, &new), "nothing to buffer between 2.2.1 and 2.3.0");
+        assert!(ObjectKind::CommandResult.differs(&legacy, &new));
+        assert!(ObjectKind::Token.differs(&old, &new));
     }
 
     #[test]

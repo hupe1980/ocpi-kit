@@ -133,7 +133,7 @@ pub(crate) fn redirect_target(
 ) -> Result<url::Url, RedirectRefused> {
     let Ok(target) = current.join(location) else {
         return Err(RedirectRefused {
-            target: shown(location),
+            target: "a `Location` that is not a URL".to_owned(),
             reason: "the peer redirected to something that is not a URL".to_owned(),
         });
     };
@@ -180,17 +180,19 @@ fn same_origin(from: &url::Url, to: &url::Url) -> bool {
         && to.port().is_none()
 }
 
-/// A URL with its query and fragment removed, for an error message.
+/// A URL as an error message or log line shows it: its origin, and `/…` for whatever follows.
+///
+/// The path of an OCPI URL ends in object identifiers, so none of it is shown.
 pub(crate) fn redacted(url: &url::Url) -> String {
-    let mut shown = url.clone();
-    shown.set_query(None);
-    shown.set_fragment(None);
-    shown.to_string()
+    let text = url.as_str();
+    let origin = &text[..origin_len(text)];
+    if url.path().trim_matches('/').is_empty() { origin.to_owned() } else { format!("{origin}/…") }
 }
 
-fn shown(text: &str) -> String {
-    let cut = text.find(['?', '#']).unwrap_or(text.len());
-    text[..cut].chars().take(200).collect()
+/// The length of `scheme://authority` in an absolute URL.
+pub(crate) fn origin_len(url: &str) -> usize {
+    let authority = url.find("://").map_or(0, |i| i + 3);
+    url[authority..].find(['/', '?', '#']).map_or(url.len(), |i| authority + i)
 }
 
 #[cfg(test)]
@@ -275,16 +277,17 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_does_not_repeat_what_the_peer_put_in_the_query() {
+    fn a_refusal_names_the_origin_and_nothing_the_peer_put_after_it() {
         let refused = follow(
             http::Method::GET,
             "https://cpo.example/a",
-            "https://other.example/x?token=secret#frag",
+            "https://other.example/tokens/04A1B2?token=secret#frag",
             0,
         )
         .unwrap_err();
-        assert_eq!(refused.target, "https://other.example/x");
+        assert_eq!(refused.target, "https://other.example/…");
         assert!(!format!("{refused:?}").contains("secret"));
+        assert_eq!(redacted(&u("https://cpo.example:8443")), "https://cpo.example:8443");
     }
 
     /// The connect-time check end to end: a public-looking name whose record points at loopback.

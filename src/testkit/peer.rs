@@ -16,7 +16,7 @@
 //! let peer = MockPeer::cpo(base.clone());
 //! peer.locations.put(sample::location("LOC1")?);
 //!
-//! let app = peer.mount(OcpiRouter::new(VersionNumber::V2_3_0, base, peer.token_store())).build();
+//! let app = peer.router(&[VersionNumber::V2_3_0, VersionNumber::V2_2_1]).build();
 //! axum::serve(tokio::net::TcpListener::bind("127.0.0.1:8080").await?, app).await?;
 //! # Ok(())
 //! # }
@@ -162,15 +162,47 @@ impl MockPeer {
     /// other.
     #[must_use]
     pub fn token_store(&self) -> Arc<InMemoryTokenStore> {
+        self.token_store_for(&[crate::CANONICAL_VERSION])
+    }
+
+    /// A token store for a peer serving several versions.
+    ///
+    /// A platform is registered in one version and may only call that version's endpoints, so
+    /// each version has its own partner: [`test_token("c")`](super::test_token) is registered in
+    /// the first of `versions`, and `test_token("2.2.1")` and the like in each of the others.
+    #[must_use]
+    pub fn token_store_for(&self, versions: &[crate::VersionNumber]) -> Arc<InMemoryTokenStore> {
         let partner = if self.role == Role::Cpo {
             PartyRole::new(super::test_msp(), Role::Emsp)
         } else {
             PartyRole::new(super::test_cpo(), Role::Cpo)
         };
         let store = Arc::new(InMemoryTokenStore::new());
-        store.insert(super::test_token("c"), super::registered_peer("partner", vec![partner.clone()]));
+        for (i, version) in versions.iter().enumerate() {
+            let token = if i == 0 { super::test_token("c") } else { super::test_token(version.as_str()) };
+            let partner = super::registered_peer("partner", vec![partner.clone()]);
+            store.insert(token, partner.with_version(version.clone()));
+        }
         store.insert(super::test_token("a"), super::bootstrap_peer("bootstrap", vec![partner]));
         store
+    }
+
+    /// A router serving this peer in `versions`, published under its base URL, with
+    /// [`token_store_for`](Self::token_store_for) as its partners.
+    ///
+    /// OCPI 2.1.1 may be among them: the peer then speaks to 2.1.1 partners in the role it was
+    /// created with.
+    #[must_use]
+    pub fn router(&self, versions: &[crate::VersionNumber]) -> OcpiRouter {
+        let legacy = crate::VersionNumber::V2_1_1;
+        let router = OcpiRouter::new(self.base.clone(), self.token_store_for(versions))
+            .versions(versions.iter().filter(|v| **v != legacy).cloned());
+        let router = if versions.contains(&legacy) {
+            router.serve_2_1_1_as(PartyRole::new(self.party.clone(), self.role))
+        } else {
+            router
+        };
+        self.mount(router)
     }
 
     /// Mounts every module this peer serves onto `router`.
@@ -196,10 +228,6 @@ impl MockPeer {
             .invoice_reconciliation_sender(self.clone())
             .invoice_reconciliation_receiver(self.clone())
     }
-
-    fn endpoint(&self, module: &str) -> Url {
-        self.base.join(module)
-    }
 }
 
 /// `404` for an object this peer does not hold.
@@ -212,8 +240,8 @@ fn missing(what: &str, id: &str) -> OcpiError {
 // ---------------------------------------------------------------------------------------------
 
 impl LocationsSender for MockPeer {
-    async fn list(&self, query: PageQuery, _c: RequestContext) -> Handled<Page<Location>> {
-        Ok(self.locations.page(&query, &self.endpoint("locations")))
+    async fn list(&self, query: PageQuery, c: RequestContext) -> Handled<Page<Location>> {
+        Ok(self.locations.page(&query, &c.endpoint))
     }
 
     async fn location(&self, location_id: String, _c: RequestContext) -> Handled<Location> {
@@ -333,8 +361,8 @@ impl LocationsReceiver for MockPeer {
 // ---------------------------------------------------------------------------------------------
 
 impl SessionsSender for MockPeer {
-    async fn list(&self, query: PageQuery, _c: RequestContext) -> Handled<Page<Session>> {
-        Ok(self.sessions.page(&query, &self.endpoint("sessions")))
+    async fn list(&self, query: PageQuery, c: RequestContext) -> Handled<Page<Session>> {
+        Ok(self.sessions.page(&query, &c.endpoint))
     }
 
     async fn set_charging_preferences(
@@ -380,8 +408,8 @@ impl SessionsReceiver for MockPeer {
 // ---------------------------------------------------------------------------------------------
 
 impl CdrsSender for MockPeer {
-    async fn list(&self, query: PageQuery, _c: RequestContext) -> Handled<Page<Cdr>> {
-        Ok(self.cdrs.page(&query, &self.endpoint("cdrs")))
+    async fn list(&self, query: PageQuery, c: RequestContext) -> Handled<Page<Cdr>> {
+        Ok(self.cdrs.page(&query, &c.endpoint))
     }
 }
 
@@ -390,7 +418,7 @@ impl CdrsReceiver for MockPeer {
         self.cdrs.get(&cdr_id).ok_or_else(|| missing("CDR", &cdr_id))
     }
 
-    async fn post_cdr(&self, cdr: Cdr, _c: RequestContext) -> Handled<Url> {
+    async fn post_cdr(&self, cdr: Cdr, c: RequestContext) -> Handled<Url> {
         // "The eMSP returns the URL to the just created CDR object in the Location header field."
         // A CDR is immutable, so re-POSTing one is the peer's mistake, not ours to overwrite.
         if self.cdrs.get(cdr.id.as_str()).is_some() {
@@ -399,7 +427,8 @@ impl CdrsReceiver for MockPeer {
                 status_message: Some(format!("CDR {} has already been received", cdr.id)),
             });
         }
-        let url = self.endpoint("cdrs").join_segment(cdr.id.as_str());
+        // The Receiver endpoint the CDR arrived at, which is where `GET` finds it again.
+        let url = c.endpoint.join_segment(cdr.id.as_str());
         self.cdrs.put(cdr);
         Ok(url)
     }
@@ -410,8 +439,8 @@ impl CdrsReceiver for MockPeer {
 // ---------------------------------------------------------------------------------------------
 
 impl TariffsSender for MockPeer {
-    async fn list(&self, query: PageQuery, _c: RequestContext) -> Handled<Page<Tariff>> {
-        Ok(self.tariffs.page(&query, &self.endpoint("tariffs")))
+    async fn list(&self, query: PageQuery, c: RequestContext) -> Handled<Page<Tariff>> {
+        Ok(self.tariffs.page(&query, &c.endpoint))
     }
 }
 
@@ -434,8 +463,8 @@ impl TariffsReceiver for MockPeer {
 // ---------------------------------------------------------------------------------------------
 
 impl TokensSender for MockPeer {
-    async fn list(&self, query: PageQuery, _c: RequestContext) -> Handled<Page<Token>> {
-        Ok(self.tokens.page(&query, &self.endpoint("tokens")))
+    async fn list(&self, query: PageQuery, c: RequestContext) -> Handled<Page<Token>> {
+        Ok(self.tokens.page(&query, &c.endpoint))
     }
 
     async fn authorize(
@@ -492,14 +521,12 @@ impl TokensReceiver for MockPeer {
 // ---------------------------------------------------------------------------------------------
 
 impl InvoiceReconciliationSender for MockPeer {
-    async fn list(&self, query: PageQuery, _c: RequestContext) -> Handled<Page<InvoiceReconciliationRecord>> {
+    async fn list(&self, query: PageQuery, c: RequestContext) -> Handled<Page<InvoiceReconciliationRecord>> {
         // Only the records this peer issued. Records a partner pushed here are that partner's
         // invoices to us; listing them to every other partner would leak one roaming
         // relationship's billing to the next.
         let own = self.party.clone();
-        Ok(self
-            .invoice_reconciliation
-            .page_where(&query, &self.endpoint("invoicereconciliation"), |r| r.owner_party() == own))
+        Ok(self.invoice_reconciliation.page_where(&query, &c.endpoint, |r| r.owner_party() == own))
     }
 }
 

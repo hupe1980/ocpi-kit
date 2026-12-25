@@ -1,5 +1,12 @@
 //! A roaming hub: routing, broadcast push, open routing, GET All, and version bridging.
 //!
+//! # Ingress
+//!
+//! [`Forwardable::from_request`] turns an authenticated request into what [`Forwarder`] relays,
+//! classified by the router's own receiver-prefix rule. It refuses an `OCPI-from` the platform did
+//! not register, a missing `OCPI-from`, configuration modules and token A, so nothing unchecked is
+//! relayed in another party's name.
+//!
 //! # The four routing arrangements
 //!
 //! A hub can tell which one it is looking at from the headers and the method alone, which is what
@@ -103,7 +110,7 @@ pub fn bridge(sender: &VersionNumber, receiver: &VersionNumber) -> Bridge {
     }
     // Whether the *models* exist is not the question; whether the *conversions* do is. A build
     // with `v2_1_1` on models 2.1.1 perfectly well and still cannot carry an object out of it.
-    if !crate::convert::wire::bridgeable(sender, receiver) {
+    if !crate::convert::wire::bridgeable_without_parties(sender, receiver) {
         return Bridge::Unsupported;
     }
     if receiver.release_rank() > sender.release_rank() { Bridge::Upgrade } else { Bridge::Downgrade }

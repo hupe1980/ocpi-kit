@@ -87,15 +87,16 @@ makes those layers work, not an optional extra.
 versions".** Whether both versions are *modelled* is a different question, and answering that one
 instead promises translations that do not exist.
 
-**A merge patch crosses a version boundary by inspection, not conversion.** A patch is not an
-object, so it cannot be decoded and re-encoded; but one writing only fields the two versions agree
-about means the same thing in both. `ObjectKind::divergent_fields` is the list they disagree about.
+**A merge patch crosses a version boundary field by field.** A patch is not an object, so it cannot
+be decoded and re-encoded. A field both versions write alike crosses unchanged, one that translates
+on its own is translated, and any other refuses the whole patch rather than applying half of it.
 
 **`v2_2_1` implements the 2.2.1-d2 errata semantics.** The bugfix branch is what people deploy.
 
-**OCPI 2.1.1 is modelled and deliberately not bridged.** It has no owner fields on objects, no
-routing headers and no `Price`, so carrying an object across that boundary is a decision about a
-particular deployment rather than a translation a library can make on its own.
+**OCPI 2.1.1 crosses at the edge, given the connection's parties.** Its objects name no owner, so
+the crossing is told who is the CPO and who is the eMSP and derives the rest. A value it has to
+assume is reported as assumed; a value with no honest form in the other version is refused. A hub
+does not carry 2.1.1: one connection does not fix the roles of the parties it forwards between.
 
 ## Tariffs and tax
 
@@ -154,8 +155,17 @@ See [Tariffs](@/docs/layers/tariffs.md).
 ## Server
 
 **A router refuses at start-up to publish a version it cannot write.** The handler traits speak
-2.3.0; a router advertising 2.1.1 would answer partners with plausible objects in a shape that
-version does not define. See [Server](@/docs/layers/server.md).
+2.3.0; a router that only labelled itself with another version would answer partners with
+plausible objects in a shape that version does not define. See [Server](@/docs/layers/server.md).
+
+**One router serves every version, and a partner calls the one it registered.** The version is a
+path segment under one root, with one `/versions`. A functional request to another version's
+endpoints is refused with `2001` before a handler runs, because its body would be read in the wrong
+shape.
+
+**Telemetry shows a URL up to its module endpoint.** An OCPI object URL ends in identifiers, and a
+Tokens URL in a card uid; spans, log lines and error messages are copied into stores that were
+never meant to hold either.
 
 **`ServerConfig::receiver_path_prefix` defaults to `Some("receiver")`.** Locations Sender
 `{loc}/{evse}/{conn}` and Receiver `{cc}/{party}/{loc}` are both three segments, so no route
@@ -207,7 +217,7 @@ refused connection, and telling them apart by searching another crate's error me
 the nearest one. `OcpiError::NotRoutable` carries the specification's own advice: omit the
 `OCPI-to-` headers and make it an Open Routing Request. See [Hub](@/docs/layers/hub.md).
 
-**A crossing this build cannot translate is refused rather than relayed**, by default. Handing a
+**A crossing a hub cannot translate is refused rather than relayed**, by default. Handing a
 2.1.1 object to a 2.3.0 party produces a document the receiver misreads rather than rejects.
 `Unbridgeable::RelayVerbatim` is there for a hub that is deliberately a pipe.
 

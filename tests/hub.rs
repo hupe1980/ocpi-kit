@@ -435,3 +435,184 @@ async fn a_downstream_429_is_relayed_with_its_retry_hint() {
     );
     assert_eq!(error.http_status(), 429, "the hub answers the requester with the same status");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Ingress: a hub app made of `Auth`, `Forwardable::from_request` and `Forwarder`, over sockets.
+
+mod ingress {
+    use super::*;
+
+    use axum::body::Bytes;
+    use axum::extract::State;
+    use axum::response::{IntoResponse, Response};
+    use ocpi_kit::server::{
+        Auth, AuthState, AuthenticatedPeer, InMemoryTokenStore, OcpiErrorResponse, OcpiReply, ServerConfig,
+        TokenStore,
+    };
+    use ocpi_kit::transport::{CredentialsToken, Quirks, TokenRole};
+    use ocpi_kit::v2_3_0::credentials::PartyRole;
+
+    struct Hub {
+        tokens: InMemoryTokenStore,
+        config: ServerConfig,
+        client: OcpiClient,
+        table: RoutingTable,
+    }
+
+    impl AuthState for Hub {
+        fn tokens(&self) -> &dyn TokenStore {
+            &self.tokens
+        }
+        fn quirks(&self) -> &Quirks {
+            &self.config.quirks
+        }
+    }
+
+    /// The handler the hub page shows.
+    async fn ingress(
+        State(hub): State<Arc<Hub>>,
+        Auth(peer): Auth,
+        parts: http::request::Parts,
+        body: Bytes,
+    ) -> Result<Response, OcpiErrorResponse> {
+        let request = Forwardable::from_request(&parts, &body, &peer, VersionNumber::V2_3_0, &hub.config)?;
+        let refuse = |e: OcpiError| OcpiErrorResponse::new(e).with_ids(request.ids.clone());
+        let forwarder = Forwarder::new(hub.client.transport(), &hub.table, hub_party());
+        let (RoutingScenario::Direct, Some(to)) =
+            (request.scenario(forwarder.hub()).map_err(refuse)?, &request.routing.to)
+        else {
+            return Err(refuse(OcpiError::NotRoutable("this hub relays direct requests only".to_owned())));
+        };
+        let relayed = forwarder.relay(&request, to, request.routing.clone()).await;
+        let envelope = relayed.outcome.map_err(refuse)?;
+        Ok(OcpiReply::from_envelope(envelope)
+            .with_ids(request.ids.clone())
+            .with_routing(request.routing.response_from(to.clone()))
+            .into_response())
+    }
+
+    struct Running {
+        base: String,
+        downstream: Downstream,
+        _handle: tokio::task::JoinHandle<()>,
+    }
+
+    fn registered(token: TokenRole, parties: &[PartyRef]) -> AuthenticatedPeer {
+        AuthenticatedPeer {
+            peer_id: "cpo".to_owned(),
+            role: token,
+            roles: parties.iter().map(|p| PartyRole::new(p.clone(), Role::Cpo)).collect(),
+            version: VersionNumber::V2_3_0,
+        }
+    }
+
+    /// A hub with one downstream eMSP; token `c` is a CPO holding NL/TNM and NL/TN2, token `a`
+    /// the same platform mid-registration.
+    async fn hub() -> Running {
+        let downstream = downstream().await;
+        let table = RoutingTable::new();
+        table.upsert(platform("msp", &msp(), Role::Emsp, &downstream.base));
+        let tokens = InMemoryTokenStore::new();
+        let parties = [cpo(), PartyRef::new("NL", "TN2").expect("a valid party")];
+        tokens.insert(test_token("c"), registered(TokenRole::C, &parties));
+        tokens.insert(test_token("a"), registered(TokenRole::A, &parties));
+        let hub = Arc::new(Hub { tokens, config: ServerConfig::default(), client: client(), table });
+
+        let app = axum::Router::new()
+            .nest("/ocpi/2.3.0", axum::Router::new().route("/{*rest}", axum::routing::any(ingress)))
+            .with_state(hub);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("can bind");
+        let port = listener.local_addr().expect("has an address").port();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Running { base: format!("http://127.0.0.1:{port}/ocpi/2.3.0"), downstream, _handle: handle }
+    }
+
+    async fn send(
+        hub: &Running,
+        token: &CredentialsToken,
+        method: Method,
+        path: &str,
+        from: Option<&PartyRef>,
+    ) -> (u16, serde_json::Value) {
+        let mut request = reqwest::Client::new()
+            .request(method, format!("{}{path}", hub.base))
+            .header("Authorization", token.to_header_value())
+            .header(hdr::X_CORRELATION_ID, "corr-1")
+            .header(hdr::OCPI_TO_COUNTRY_CODE, msp().country_code.as_str())
+            .header(hdr::OCPI_TO_PARTY_ID, msp().party_id.as_str())
+            .body(r#"{"id":"LOC1"}"#);
+        if let Some(from) = from {
+            request = request
+                .header(hdr::OCPI_FROM_COUNTRY_CODE, from.country_code.as_str())
+                .header(hdr::OCPI_FROM_PARTY_ID, from.party_id.as_str());
+        }
+        let response = request.send().await.expect("the hub answers");
+        let status = response.status().as_u16();
+        (status, response.json().await.expect("an OCPI envelope"))
+    }
+
+    #[tokio::test]
+    async fn a_put_reaches_the_downstream_receiver_through_the_ingress() {
+        let hub = hub().await;
+        let (status, body) =
+            send(&hub, &test_token("c"), Method::PUT, "/receiver/locations/NL/TNM/LOC1?x=1", Some(&cpo()))
+                .await;
+        assert_eq!((status, body["status_code"].as_u64()), (200, Some(1000)), "{body}");
+
+        let seen = hub.downstream.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].method, "PUT");
+        assert_eq!(seen[0].path, "/locations/NL/TNM/LOC1", "the eMSP's own Locations Receiver URL");
+        assert_eq!(seen[0].query.as_deref(), Some("x=1"));
+        assert_eq!(seen[0].body, r#"{"id":"LOC1"}"#);
+        assert_eq!(seen[0].from.as_deref(), Some("NL/TNM"));
+        assert_eq!(seen[0].to.as_deref(), Some("DE/ABC"));
+        assert_eq!(seen[0].correlation_id, "corr-1");
+    }
+
+    #[tokio::test]
+    async fn either_registered_party_may_send() {
+        let hub = hub().await;
+        let tn2 = PartyRef::new("NL", "TN2").expect("a valid party");
+        for from in [cpo(), tn2] {
+            let (_, body) = send(&hub, &test_token("c"), Method::GET, "/locations", Some(&from)).await;
+            assert_eq!(body["status_code"].as_u64(), Some(1000), "{from}: {body}");
+        }
+        assert_eq!(hub.downstream.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn nothing_unroutable_reaches_the_downstream_party() {
+        let hub = hub().await;
+        let spoofed = PartyRef::new("NL", "XXX").expect("a valid party");
+        let c = test_token("c");
+        let a = test_token("a");
+        let tnm = cpo();
+        // (case, token, method, path, OCPI-from, HTTP status; the OCPI status is 2001 below 401)
+        let cases = [
+            (
+                "a spoofed sender writing",
+                &c,
+                Method::PUT,
+                "/receiver/locations/NL/XXX/LOC1",
+                Some(&spoofed),
+                200,
+            ),
+            ("a spoofed sender reading", &c, Method::GET, "/locations", Some(&spoofed), 200),
+            ("no sender", &c, Method::PUT, "/receiver/locations/NL/TNM/LOC1", None, 200),
+            ("a configuration module", &c, Method::GET, "/credentials", Some(&tnm), 200),
+            ("token A", &a, Method::PUT, "/receiver/locations/NL/TNM/LOC1", Some(&tnm), 401),
+        ];
+        for (case, token, method, path, from, http) in cases {
+            let (status, body) = send(&hub, token, method, path, from).await;
+            assert_eq!(status, http, "{case}: {body}");
+            if http == 200 {
+                assert_eq!(body["status_code"].as_u64(), Some(2001), "{case}: {body}");
+            }
+            assert!(body["timestamp"].is_string(), "{case}: an OCPI envelope, {body}");
+        }
+        assert_eq!(hub.downstream.seen(), Vec::new(), "no refused request reached the eMSP");
+    }
+}

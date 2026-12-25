@@ -6,7 +6,7 @@ default-members = ["."]
 
 [package]
 name = "ocpi-kit"
-version = "0.10.0"
+version = "0.12.0"
 edition = "2024"
 rust-version = "1.96"
 description = "OCPI (Open Charge Point Interface) for Rust and EV roaming: exact models for OCPI 2.3.0 edition 2, 2.2.1 and 2.1.1, async client, axum server, roaming hub, invoice reconciliation, eMAID and EVSE ID parsing, and an auditable tariff engine."
@@ -77,6 +77,7 @@ insta = { version = "1.48.0", features = ["json"] }
 proptest = "1.11.0"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread"] }
+tracing = "0.1.44"
 wiremock = "0.6.5"
 
 [features]
@@ -88,7 +89,8 @@ default = ["v2_3_0", "v2_2_1", "transport"]
 v2_3_0 = ["dep:bon"]
 ## OCPI 2.2.1 wire model, defined as a delta from the 2.3.0 model.
 v2_2_1 = ["v2_3_0"]
-## OCPI 2.1.1 wire model (legacy), defined as a delta from the 2.3.0 model.
+## OCPI 2.1.1 wire model (legacy), defined as a delta from the 2.3.0 model. With `client` or
+## `server`, 2.1.1 partners are called and served from the canonical model.
 v2_1_1 = ["v2_3_0"]
 ## Bookings module of the OCPI 2.3.0 `bookings` release branch, which edition 2 does not include.
 bookings = ["v2_3_0"]
@@ -124,7 +126,8 @@ server = [
     "dep:tracing",
     "dep:serde_path_to_error",
 ]
-## Hub: routing table, forwarder, broadcast push, GET-All merge, version bridging.
+## Hub: authenticated ingress with `OCPI-from` checks, routing table, forwarder, broadcast push,
+## GET-All merge, version bridging.
 hub = ["client", "server"]
 ## Conversions between OCPI versions with loss accounting.
 ##
@@ -133,9 +136,11 @@ hub = ["client", "server"]
 convert = ["v2_2_1", "v2_3_0", "dep:thiserror"]
 ## Auditable tariff/pricing engine.
 tariffs = ["v2_3_0", "dep:thiserror", "dep:tzdb", "dep:tz-rs"]
-## Sample objects and in-memory stores for tests; with `server`, a complete conformant OCPI
-## party (`MockPeer`) to point a partner's client at.
-testkit = ["transport", "v2_3_0"]
+## Sample objects in every modelled version, a seeded generator of valid objects and of valid
+## ones broken in one field, and in-memory stores for tests; with `server`, a complete conformant
+## OCPI party (`MockPeer`) to point a partner at. Enables `convert`, which derives the older
+## samples from the canonical ones.
+testkit = ["transport", "v2_3_0", "convert"]
 ## `JsonSchema` derives for every wire type.
 schema = ["dep:schemars"]
 ## Exact JSON numbers: no binary float at the boundary. Enables `serde_json/arbitrary_precision`,
@@ -180,6 +185,10 @@ name = "modules"
 required-features = ["client", "server", "testkit"]
 
 [[test]]
+name = "advertised_routes"
+required-features = ["client", "server", "testkit"]
+
+[[test]]
 name = "hub"
 required-features = ["hub", "testkit"]
 
@@ -205,6 +214,14 @@ required-features = ["client", "testkit"]
 
 [[test]]
 name = "mock_peer_server"
+required-features = ["client", "server", "testkit"]
+
+[[test]]
+name = "legacy_peer"
+required-features = ["client", "server", "testkit", "v2_1_1"]
+
+[[test]]
+name = "no_uid_in_logs"
 required-features = ["client", "server", "testkit"]
 
 [[bench]]

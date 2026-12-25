@@ -29,13 +29,50 @@ pub struct OcpiRequest {
     pub ids: RequestIds,
     /// The JSON body, already serialised.
     pub body: Option<Vec<u8>>,
+    /// The module endpoint the URL lies under: all of it that telemetry may show.
+    endpoint: Option<Url>,
 }
 
 impl OcpiRequest {
     /// A request with freshly generated IDs and no body.
     #[must_use]
     pub fn new(method: Method, url: Url, module: ModuleId) -> Self {
-        Self { method, url, module, routing: None, ids: RequestIds::generate(), body: None }
+        Self { method, url, module, routing: None, ids: RequestIds::generate(), body: None, endpoint: None }
+    }
+
+    /// Names the module endpoint the URL lies under, which is where [`shown_url`](Self::shown_url)
+    /// cuts it.
+    #[must_use]
+    pub fn within(mut self, endpoint: &Url) -> Self {
+        self.endpoint = Some(endpoint.clone());
+        self
+    }
+
+    /// The URL as spans, log lines and error messages show it: without the object path or query.
+    ///
+    /// An OCPI object URL ends in identifiers, and a Tokens URL in a card uid
+    /// (`tokens/{uid}/authorize`), so what follows the module endpoint is replaced by `/…`. A
+    /// functional request built without [`within`](Self::within) shows its origin alone.
+    #[must_use]
+    pub fn shown_url(&self) -> String {
+        let url = self.url.as_str();
+        let bare = &url[..url.find(['?', '#']).unwrap_or(url.len())];
+        let endpoint = self.endpoint.as_ref().map(|e| {
+            let e = e.as_str();
+            e[..e.find(['?', '#']).unwrap_or(e.len())].trim_end_matches('/')
+        });
+        let kept = match endpoint {
+            Some(e) if bare.strip_prefix(e).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')) => {
+                e.len()
+            }
+            _ if !self.module.is_functional() => bare.len(),
+            _ => egress::origin_len(bare),
+        };
+        if bare[kept..].trim_matches('/').is_empty() {
+            bare.to_owned()
+        } else {
+            format!("{}/…", &bare[..kept])
+        }
     }
 
     /// Attaches routing headers, which are dropped for a configuration module.
@@ -174,10 +211,10 @@ impl Transport {
         token: &CredentialsToken,
         quirks: &Quirks,
     ) -> Result<(OcpiResponse<T>, HeaderMap), OcpiError> {
-        self.config.url_policy.check(&request.url).map_err(|e| OcpiError::UrlRefused {
-            url: request.url.as_str().to_owned(),
-            reason: e.to_string(),
-        })?;
+        self.config
+            .url_policy
+            .check(&request.url)
+            .map_err(|e| OcpiError::UrlRefused { url: request.shown_url(), reason: e.to_string() })?;
 
         let retries = if request.is_retryable() { self.config.retry.max_attempts } else { 1 };
         let mut attempt = 0u32;
@@ -203,7 +240,7 @@ impl Transport {
                         attempt,
                         %error,
                         delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
-                        url = request.url.as_str(),
+                        url = request.shown_url(),
                         "retrying a GET after a transient failure",
                     );
                     tokio::time::sleep(delay).await;
@@ -227,7 +264,7 @@ impl Transport {
             "ocpi.request",
             otel.kind = "client",
             http.request.method = %request.method,
-            url.full = request.url.as_str(),
+            url.full = request.shown_url(),
             ocpi.module = %request.module,
             ocpi.request_id = request.ids.request_id.as_str(),
             ocpi.correlation_id = request.ids.correlation_id.as_str(),
@@ -249,10 +286,10 @@ impl Transport {
         // Redirects are followed here rather than by the HTTP client, because only here are the
         // method and the URL policy known: a GET may follow a same-origin redirect the policy
         // accepts; nothing else is followed (see `egress`).
-        let mut url = request.url.parse().map_err(|e| OcpiError::UrlRefused {
-            url: request.url.as_str().to_owned(),
-            reason: e.to_string(),
-        })?;
+        let mut url = request
+            .url
+            .parse()
+            .map_err(|e| OcpiError::UrlRefused { url: request.shown_url(), reason: e.to_string() })?;
         let mut hops = 0;
         let response = loop {
             let mut builder = self
@@ -293,8 +330,8 @@ impl Transport {
             return Err(match status.as_u16() {
                 400 => OcpiError::MalformedJson(preview(&bytes)),
                 401 => OcpiError::Unauthorized(preview(&bytes)),
-                404 => OcpiError::NotFound(request.url.as_str().to_owned()),
-                405 => OcpiError::MethodNotAllowed(request.url.as_str().to_owned()),
+                404 => OcpiError::NotFound(request.shown_url()),
+                405 => OcpiError::MethodNotAllowed(request.shown_url()),
                 429 => OcpiError::TooManyRequests {
                     retry_after: headers
                         .get(http::header::RETRY_AFTER)
@@ -506,6 +543,37 @@ mod tests {
     fn a_policy_that_does_not_retry_waits_for_nothing() {
         let policy = RetryPolicy::none();
         assert_eq!(policy.delay_for(3, 12345), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn a_shown_url_ends_at_the_module_endpoint() {
+        let endpoint = Url::new("https://e.com/ocpi/2.3.0/tokens").unwrap();
+        let shown = |url: &str, module: ModuleId, within: bool| {
+            let request = OcpiRequest::new(Method::GET, Url::new(url).unwrap(), module);
+            if within { request.within(&endpoint).shown_url() } else { request.shown_url() }
+        };
+        let cut = "https://e.com/ocpi/2.3.0/tokens/…";
+        assert_eq!(
+            shown("https://e.com/ocpi/2.3.0/tokens/04A1B2/authorize?type=RFID", ModuleId::Tokens, true),
+            cut
+        );
+        assert_eq!(shown("https://e.com/ocpi/2.3.0/tokens/NL/TNM/04A1B2", ModuleId::Tokens, true), cut);
+        // The list itself has nothing to hide but its query.
+        assert_eq!(
+            shown("https://e.com/ocpi/2.3.0/tokens?offset=50", ModuleId::Tokens, true),
+            "https://e.com/ocpi/2.3.0/tokens"
+        );
+        // A sibling path is not under the endpoint, and an unplaced functional URL shows its origin.
+        assert_eq!(
+            shown("https://e.com/ocpi/2.3.0/tokens2/04A1B2", ModuleId::Tokens, true),
+            "https://e.com/…"
+        );
+        assert_eq!(shown("https://e.com/cb/04A1B2", ModuleId::Commands, false), "https://e.com/…");
+        // Versions and credentials URLs carry no object.
+        assert_eq!(
+            shown("https://e.com/ocpi/versions?x=1", ModuleId::Versions, false),
+            "https://e.com/ocpi/versions"
+        );
     }
 
     #[test]

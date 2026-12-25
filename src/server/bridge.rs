@@ -1,15 +1,19 @@
-//! Serving an older OCPI version from handlers written against the canonical one.
+//! The edge of a served version: who may call it, and in which wire format.
 //!
-//! [`OcpiRouter`](super::OcpiRouter) takes the version it publishes as an argument; this
-//! middleware is what makes that argument mean something. On a router published as 2.2.1 it
-//! upgrades each request body into the canonical [`v2_3_0`](crate::v2_3_0) model before a handler
-//! sees it, and downgrades the `data` of each response on the way out, so a platform serving both
-//! versions writes its handlers once.
+//! [`OcpiRouter`](super::OcpiRouter) serves every version from one set of handlers written
+//! against the canonical [`v2_3_0`](crate::v2_3_0) model. This middleware sits in front of each
+//! version and does two things:
 //!
-//! It is installed only when the version differs, so a canonical router pays nothing, and it acts
-//! only on the endpoints whose object actually changed — [`ObjectKind::for_endpoint`] returns
-//! `None` for the rest. A version this build has no conversions for is refused by
-//! [`OcpiRouter::build`](super::OcpiRouter::build) at start-up.
+//! * It **refuses a platform that registered another version**. A body is read by the rules of
+//!   the path it arrives under, so a 2.2.1 platform calling a 2.3.0 endpoint would have its
+//!   document read in a version it did not negotiate. `versions`, the version details and
+//!   `credentials` stay reachable, which is how a platform switches version.
+//! * On a version other than the canonical one it **translates**: each request body up before a
+//!   handler sees it, the `data` of each response down on the way out. It acts only on the
+//!   endpoints whose object differs ([`ObjectKind::for_endpoint`]), so a canonical route buffers
+//!   nothing.
+//!
+//! The token is resolved once, here; the [`Auth`](super::Auth) extractor reuses the result.
 //!
 //! Spec: 2.3.0 §transport_and_format_interface_endpoints, §version_information_endpoint
 
@@ -21,11 +25,16 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use http::StatusCode as HttpStatus;
 
+use crate::convert::Lossy;
+use crate::convert::legacy::Parties;
 use crate::convert::wire::{ObjectKind, Payload};
-use crate::transport::OcpiError;
+use crate::transport::headers::{AUTHORIZATION, header_str};
+use crate::transport::{CredentialsToken, OcpiError, RequestIds, StatusCode};
 use crate::{InterfaceRole, ModuleId, VersionNumber};
 
+use super::auth::AuthenticatedPeer;
 use super::error::OcpiErrorResponse;
+use super::extract::AuthState;
 use super::router::OcpiState;
 
 /// The largest body this middleware will buffer in order to translate it.
@@ -34,23 +43,88 @@ use super::router::OcpiState;
 /// past it is refused rather than held in memory, which is the same bound `axum` would apply.
 const MAX_BRIDGED_BODY: usize = 8 * 1024 * 1024;
 
-/// Translates request and response bodies between the version this router publishes and the
-/// canonical model its handlers are written against.
-pub(crate) async fn translate(State(state): State<Arc<OcpiState>>, request: Request, next: Next) -> Response {
-    let theirs = state.version().clone();
+/// One request's crossing: the version the platform speaks and, for OCPI 2.1.1, who is who.
+struct Crossing {
+    theirs: VersionNumber,
+    parties: Option<Parties>,
+}
+
+impl Crossing {
+    /// Logs a crossing's account: a warning for 2.2.1, where a loss is an exception, a debug line
+    /// for 2.1.1, where every object loses or assumes something.
+    fn report(&self, kind: ObjectKind, lossy: &Lossy) {
+        let Some(note) = lossy.to_status_message() else { return };
+        if self.theirs == VersionNumber::V2_1_1 {
+            tracing::debug!(ocpi.peer_version = %self.theirs, ocpi.object = %kind, "{note}");
+        } else {
+            tracing::warn!(ocpi.peer_version = %self.theirs, ocpi.object = %kind, "{note}");
+        }
+    }
+}
+
+/// The platform the request's token resolves to, or `None` to let the `Auth` extractor answer
+/// `401` in its own words.
+fn authenticate(state: &OcpiState, headers: &http::HeaderMap) -> Option<AuthenticatedPeer> {
+    let header = header_str(headers, &AUTHORIZATION)?;
+    let token = CredentialsToken::parse_header(header, state.quirks().accept_unencoded_token).ok()?;
+    state.tokens().resolve(&token)
+}
+
+/// Checks the platform's registered version and translates between it and the canonical model.
+pub(crate) async fn edge(State(state): State<Arc<OcpiState>>, mut request: Request, next: Next) -> Response {
+    let peer = authenticate(&state, request.headers());
     let path = request.uri().path().to_owned();
-    let Some((module, interface, below)) = state.endpoint_of(&path) else {
-        // `/versions` and the version details are the same objects in every version this bridges,
-        // and an unmounted path is about to become a 404 either way.
+    let endpoint = state.endpoint_of(&path);
+    if let (Some(peer), Some((module, ..))) = (&peer, &endpoint)
+        && *module != ModuleId::Credentials
+        && peer.role.may_access(module)
+        && peer.version != *state.version()
+    {
+        let error = OcpiError::Remote {
+            status_code: StatusCode::INVALID_PARAMETERS,
+            status_message: Some(format!(
+                "this platform is registered in OCPI {} and called an OCPI {} endpoint; call the endpoints \
+                 of the version it registered, or switch version with a credentials PUT",
+                peer.version,
+                state.version(),
+            )),
+        };
+        let ids = RequestIds::from_headers_or_generate(request.headers());
+        return OcpiErrorResponse::new(error).with_ids(ids).into_response();
+    }
+    let theirs = state.version().clone();
+    let crossing = Crossing {
+        parties: state.legacy().map(|us| match peer.as_ref().and_then(|p| p.parties().next()) {
+            Some(peer) => us.clone().with_peer(peer.clone()),
+            None => us.clone(),
+        }),
+        theirs,
+    };
+    let authenticated = peer.is_some();
+    if let Some(peer) = peer {
+        request.extensions_mut().insert(peer);
+    }
+    // The canonical version has nothing to translate, and so has a request that is about to be
+    // answered 401. `/versions` and the version details are not endpoints of a module.
+    let Some((module, interface, below)) = endpoint.filter(|_| crossing.theirs != crate::CANONICAL_VERSION)
+    else {
         return next.run(request).await;
     };
+    if !state.advertises(&module, interface) {
+        // Mounted for the other versions; this one does not list it.
+        let unlisted = OcpiError::NotFound(format!("OCPI {} has no such endpoint here", crossing.theirs));
+        return OcpiErrorResponse::new(unlisted).into_response();
+    }
+    if !authenticated {
+        return next.run(request).await;
+    }
 
-    let request = match rewrite_request(request, &theirs, &module, interface, &below).await {
+    let request = match rewrite_request(request, &crossing, &module, interface, &below).await {
         Ok(request) => request,
         Err(error) => return OcpiErrorResponse::new(error).into_response(),
     };
     let response = next.run(request).await;
-    match rewrite_response(response, &theirs, &module, interface, &below).await {
+    match rewrite_response(response, &crossing, &module, interface, &below).await {
         Ok(response) => response,
         Err(error) => OcpiErrorResponse::new(error).into_response(),
     }
@@ -58,66 +132,50 @@ pub(crate) async fn translate(State(state): State<Arc<OcpiState>>, request: Requ
 
 async fn rewrite_request(
     request: Request,
-    theirs: &VersionNumber,
+    crossing: &Crossing,
     module: &ModuleId,
     interface: InterfaceRole,
     below: &str,
 ) -> Result<Request, OcpiError> {
-    let Some(kind) = ObjectKind::for_endpoint(module, interface, below, Payload::Request) else {
+    let theirs = &crossing.theirs;
+    let Some(kind) = ObjectKind::for_endpoint(module, interface, below, Payload::Request)
+        .filter(|kind| kind.differs(theirs, &crate::CANONICAL_VERSION))
+    else {
         return Ok(request);
     };
-    // A merge patch is not an object and cannot be decoded, converted and re-encoded. It does not
-    // have to be: everything the two versions agree about crosses unchanged, and a patch that
-    // writes a field they do not is refused with the recovery the specification prescribes.
-    if request.method() == http::Method::PATCH {
-        return check_patch(request, theirs, kind).await;
-    }
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
     let bytes = read(body).await?;
     if bytes.is_empty() {
         return Ok(Request::from_parts(parts, Body::from(bytes)));
     }
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|e| OcpiError::MalformedJson(e.to_string()))?;
-    let converted = kind
-        .bridge(theirs, &crate::CANONICAL_VERSION, value)
-        .map_err(|e| OcpiError::Decode { path: "/".to_owned(), message: e.to_string() })?;
+    let converted = if parts.method == http::Method::PATCH {
+        // A merge patch is not an object: it crosses field by field or not at all.
+        kind.patch(theirs, &crate::CANONICAL_VERSION, value)
+            .map_err(|e| OcpiError::Unsupported(e.to_string()))?
+    } else {
+        kind.bridge_with(theirs, &crate::CANONICAL_VERSION, value, crossing.parties.as_ref())
+            .map_err(|e| OcpiError::Decode { path: "/".to_owned(), message: e.to_string() })?
+    };
     let bytes = serde_json::to_vec(&converted.value).map_err(|e| OcpiError::MalformedJson(e.to_string()))?;
-    Ok(Request::from_parts(parts, Body::from(bytes)))
-}
-
-/// Lets a merge patch through when it means the same thing in both versions.
-async fn check_patch(
-    request: Request,
-    theirs: &VersionNumber,
-    kind: ObjectKind,
-) -> Result<Request, OcpiError> {
-    let (parts, body) = request.into_parts();
-    let bytes = read(body).await?;
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|e| OcpiError::MalformedJson(e.to_string()))?;
-    let fields: Vec<&str> =
-        value.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
-    if !kind.patch_crosses_unchanged(&fields) {
-        return Err(OcpiError::Unsupported(format!(
-            "this PATCH writes {fields:?}, and a {kind} does not carry {} the same way in OCPI \
-             {theirs} as in OCPI {}; GET the object and PUT it back instead, which is the \
-             recovery the specification prescribes for a refused PATCH",
-            kind.divergent_fields().join(", "),
-            crate::CANONICAL_VERSION,
-        )));
-    }
+    parts.headers.remove(http::header::CONTENT_LENGTH);
+    crossing.report(kind, &converted.lossy);
+    parts.extensions.insert(converted.lossy);
     Ok(Request::from_parts(parts, Body::from(bytes)))
 }
 
 async fn rewrite_response(
     response: Response,
-    theirs: &VersionNumber,
+    crossing: &Crossing,
     module: &ModuleId,
     interface: InterfaceRole,
     below: &str,
 ) -> Result<Response, OcpiError> {
-    let Some(kind) = ObjectKind::for_endpoint(module, interface, below, Payload::Response) else {
+    let theirs = &crossing.theirs;
+    let Some(kind) = ObjectKind::for_endpoint(module, interface, below, Payload::Response)
+        .filter(|kind| kind.differs(&crate::CANONICAL_VERSION, theirs))
+    else {
         return Ok(response);
     };
     let (parts, body) = response.into_parts();
@@ -134,12 +192,10 @@ async fn rewrite_response(
         return Ok(Response::from_parts(parts, Body::from(bytes)));
     };
     let converted = kind
-        .bridge(&crate::CANONICAL_VERSION, theirs, data)
-        .map_err(|e| OcpiError::Transport(e.to_string()))?;
+        .bridge_with(&crate::CANONICAL_VERSION, theirs, data, crossing.parties.as_ref())
+        .map_err(|e| OcpiError::Unsupported(e.to_string()))?;
     envelope["data"] = converted.value;
-    if let Some(note) = converted.lossy.to_status_message() {
-        tracing::warn!(ocpi.peer_version = %theirs, ocpi.object = %kind, "{note}");
-    }
+    crossing.report(kind, &converted.lossy);
     let bytes = serde_json::to_vec(&envelope).map_err(|e| OcpiError::Transport(e.to_string()))?;
     let mut parts = parts;
     parts.headers.remove(http::header::CONTENT_LENGTH);
@@ -163,16 +219,7 @@ impl OcpiState {
     /// has one; where it does not, the deployment runs one router per role and only one interface
     /// of a module is mounted, so what is mounted settles it.
     pub(crate) fn endpoint_of(&self, path: &str) -> Option<(ModuleId, InterfaceRole, String)> {
-        let mut segments = path.split('/').filter(|s| !s.is_empty()).peekable();
-        let mut prefixed = false;
-        if let Some(prefix) = self.config().receiver_path_prefix.as_deref()
-            && segments.peek() == Some(&prefix)
-        {
-            segments.next();
-            prefixed = true;
-        }
-        let module = ModuleId::from(segments.next()?);
-        let below = segments.collect::<Vec<_>>().join("/");
+        let (module, prefixed, below) = classify_path(self.config().receiver_prefix(), path)?;
         let interface = if prefixed {
             InterfaceRole::Receiver
         } else if self.mounted().contains(&module, InterfaceRole::Sender) {
@@ -182,4 +229,26 @@ impl OcpiState {
         };
         Some((module, interface, below))
     }
+}
+
+/// Splits a path below the version base into module, whether it lies under the receiver prefix,
+/// and the path below the module endpoint.
+///
+/// The one statement of the prefix rule: the router classifies its own requests with it and a
+/// hub classifies the requests it forwards with it. `prefix` is normalised, as
+/// [`ServerConfig::receiver_prefix`](super::ServerConfig::receiver_prefix) returns it, and may
+/// span several segments (`ocpi/in`); it matches whole segments only, so `receivers/…` is not
+/// under `receiver`.
+pub(crate) fn classify_path(prefix: Option<&str>, path: &str) -> Option<(ModuleId, bool, String)> {
+    let (rest, prefixed) = match prefix {
+        Some(prefix) => match path.trim_start_matches('/').strip_prefix(prefix) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => (rest, true),
+            _ => (path, false),
+        },
+        None => (path, false),
+    };
+    let mut segments = rest.split('/').filter(|s| !s.is_empty());
+    let module = ModuleId::from(segments.next()?);
+    let below = segments.collect::<Vec<_>>().join("/");
+    Some((module, prefixed, below))
 }

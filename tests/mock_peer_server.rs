@@ -11,16 +11,19 @@
 
 #![cfg(all(feature = "client", feature = "server", feature = "testkit"))]
 
+use ocpi_kit::VersionNumber;
 use ocpi_kit::client::{ClientConfig, Conformance, OcpiClient, Outcome, Peer};
 use ocpi_kit::server::OcpiRouter;
 use ocpi_kit::testkit::{MockPeer, sample, test_cpo, test_msp, test_token};
 use ocpi_kit::transport::{PageQuery, Patch};
 use ocpi_kit::types::{DateTime, Url};
 use ocpi_kit::v2_3_0::types::Role;
-use ocpi_kit::{InterfaceRole, ModuleId, VersionNumber};
+use ocpi_kit::v2_3_0::versions::VersionDetails;
 
 struct Running {
+    root: Url,
     base: Url,
+    details: VersionDetails,
     peer: MockPeer,
     _handle: tokio::task::JoinHandle<()>,
 }
@@ -29,9 +32,10 @@ struct Running {
 async fn start(version: VersionNumber, extra: usize) -> Running {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("can bind");
     let port = listener.local_addr().expect("has an address").port();
-    let base = Url::new(format!("http://127.0.0.1:{port}")).expect("valid URL");
+    let root = Url::new(format!("http://127.0.0.1:{port}")).expect("valid URL");
+    let base = root.join(version.as_str());
 
-    let peer = MockPeer::cpo(base.clone()).seeded();
+    let peer = MockPeer::cpo(root.clone()).seeded();
     for i in 0..extra {
         let mut location = sample::location(&format!("LOC{}", i + 2)).expect("valid sample");
         location.last_updated =
@@ -39,36 +43,48 @@ async fn start(version: VersionNumber, extra: usize) -> Running {
                 .expect("in range");
         peer.locations.put(location);
     }
-    let app = peer.mount(OcpiRouter::new(version, base.clone(), peer.token_store())).build();
+    let router = peer.router(std::slice::from_ref(&version));
+    let details = router.version_details(&version).expect("the version is served");
+    let app = router.build();
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    Running { base, peer, _handle: handle }
+    Running { root, base, details, peer, _handle: handle }
 }
 
 fn client() -> OcpiClient {
     OcpiClient::with_config(ClientConfig::for_testing()).expect("can build a client")
 }
 
-/// A client peer pointed at the mock, with the endpoints discovery would have found.
-fn peer_at(base: &Url, version: VersionNumber) -> Peer {
-    let mut builder = Peer::builder(version, test_token("c"))
-        .versions_url(base.join("versions"))
-        .endpoint(ModuleId::Credentials, InterfaceRole::Sender, base.join("credentials"))
-        .role(test_cpo(), Role::Cpo);
-    for module in [
-        ModuleId::Locations,
-        ModuleId::Sessions,
-        ModuleId::Cdrs,
-        ModuleId::Tariffs,
-        ModuleId::Tokens,
-        ModuleId::InvoiceReconciliation,
-    ] {
-        builder = builder
-            .endpoint(module.clone(), InterfaceRole::Sender, base.join(module.as_str()))
-            .endpoint(module.clone(), InterfaceRole::Receiver, base.join("receiver").join(module.as_str()));
-    }
-    builder.build()
+/// A client peer pointed at the mock, with the endpoints its version details advertise.
+fn peer_at(server: &Running, version: VersionNumber) -> Peer {
+    Peer::builder(version, test_token("c"))
+        .versions_url(server.root.join("versions"))
+        .role(test_cpo(), Role::Cpo)
+        .endpoints_from(&server.details)
+        .build()
+}
+
+/// A CDR pushed to the Receiver interface is answered with a `Location` a partner can `GET` —
+/// built from the endpoint the request arrived at, receiver prefix included.
+#[tokio::test]
+async fn the_location_of_a_pushed_cdr_answers_a_get() {
+    let server = start(VersionNumber::V2_3_0, 0).await;
+    let peer = peer_at(&server, VersionNumber::V2_3_0);
+    let mut cdr = sample::cdr("PUSHED1").expect("valid sample");
+    cdr.country_code = test_msp().country_code;
+    cdr.party_id = test_msp().party_id;
+    let location = client()
+        .peer(&peer, test_msp())
+        .cdrs()
+        .post(&cdr)
+        .await
+        .expect("the CDR is accepted")
+        .expect("the eMSP returns the URL of the created CDR");
+    assert!(location.as_str().contains("/receiver/cdrs/"), "{location}");
+    let answer = raw(reqwest::Method::GET, &location, &serde_json::Value::Null).await;
+    assert_eq!(answer["status_code"], 1000, "{answer}");
+    assert_eq!(answer["data"]["id"], "PUSHED1");
 }
 
 #[tokio::test]
@@ -76,7 +92,7 @@ async fn the_reference_peer_passes_this_crates_own_conformance_run() {
     // Two Locations at least, so `module.offset` has something to distinguish and does not skip.
     let server = start(VersionNumber::V2_3_0, 4).await;
     let report =
-        Conformance::new(server.base.join("versions"), test_token("c")).run(client().transport()).await;
+        Conformance::new(server.root.join("versions"), test_token("c")).run(client().transport()).await;
 
     assert!(!report.has_failures(), "the peer a partner integrates against must be clean:\n{report}");
     for id in ["module.offset", "module.date_from", "module.link", "module.objects"] {
@@ -100,7 +116,7 @@ async fn the_reference_peer_passes_this_crates_own_conformance_run() {
 async fn every_seeded_module_answers_its_typed_client() {
     let server = start(VersionNumber::V2_3_0, 0).await;
     let c = client();
-    let peer = peer_at(&server.base, VersionNumber::V2_3_0);
+    let peer = peer_at(&server, VersionNumber::V2_3_0);
     let me = test_msp();
 
     let location = c.peer(&peer, me.clone()).locations().location("LOC1").await.expect("seeded");
@@ -129,7 +145,7 @@ async fn every_seeded_module_answers_its_typed_client() {
 async fn a_partner_can_push_and_the_peer_keeps_it() {
     let server = start(VersionNumber::V2_3_0, 0).await;
     let c = client();
-    let peer = peer_at(&server.base, VersionNumber::V2_3_0);
+    let peer = peer_at(&server, VersionNumber::V2_3_0);
     let me = test_msp();
 
     let mut token = sample::token("push-1").expect("valid sample");
@@ -168,7 +184,7 @@ async fn a_partner_can_push_and_the_peer_keeps_it() {
 async fn writing_under_a_party_that_is_not_yours_is_refused() {
     let server = start(VersionNumber::V2_3_0, 0).await;
     let c = client();
-    let peer = peer_at(&server.base, VersionNumber::V2_3_0);
+    let peer = peer_at(&server, VersionNumber::V2_3_0);
 
     // The mock's token store says this partner speaks for DE/ABC. Writing under NL/TNM is
     // "blocking client access to objects that do not belong to them", which is a 404.
@@ -186,9 +202,11 @@ async fn the_reference_peer_serves_2_2_1_from_the_same_handlers() {
     // The mock is written once, against the canonical model. A partner still on 2.2.1 gets 2.2.1.
     let server = start(VersionNumber::V2_2_1, 4).await;
     let report =
-        Conformance::new(server.base.join("versions"), test_token("c")).run(client().transport()).await;
+        Conformance::new(server.root.join("versions"), test_token("c")).run(client().transport()).await;
     assert!(!report.has_failures(), "a 2.2.1 mock must be as clean as a 2.3.0 one:\n{report}");
     assert_eq!(report.version.as_ref(), Some(&VersionNumber::V2_2_1));
+    // Invoice Reconciliation is mounted, and is not a module of 2.2.1: advertising it would warn.
+    assert_eq!(report.count(Outcome::Warn), 0, "{report}");
 
     // And the bytes really are 2.2.1: a 2.2.1 Tariff has no `tax_included`.
     let body: serde_json::Value = reqwest::Client::new()
@@ -239,7 +257,7 @@ async fn a_tariff_pushed_by_a_partner_can_be_deleted_by_its_client() {
     // The DELETE used to be mounted at a path this crate's own client never calls.
     let server = start(VersionNumber::V2_3_0, 0).await;
     let c = client();
-    let peer = peer_at(&server.base, VersionNumber::V2_3_0);
+    let peer = peer_at(&server, VersionNumber::V2_3_0);
     let me = test_msp();
 
     let mut tariff = sample::tariff("T-PUSH", "0.30").expect("valid sample");
@@ -286,7 +304,7 @@ async fn a_put_whose_body_names_another_object_than_its_path_is_a_2001() {
 async fn evse_and_connector_updates_reach_the_handler() {
     let server = start(VersionNumber::V2_3_0, 0).await;
     let c = client();
-    let peer = peer_at(&server.base, VersionNumber::V2_3_0);
+    let peer = peer_at(&server, VersionNumber::V2_3_0);
     let me = test_msp();
     let locations = c.peer(&peer, me.clone()).locations_receiver();
 
@@ -323,7 +341,7 @@ async fn evse_and_connector_updates_reach_the_handler() {
 async fn invoice_reconciliation_round_trips_all_five_operations() {
     let server = start(VersionNumber::V2_3_0, 0).await;
     let c = client();
-    let peer = peer_at(&server.base, VersionNumber::V2_3_0);
+    let peer = peer_at(&server, VersionNumber::V2_3_0);
     let me = test_msp();
     let records = c.peer(&peer, me.clone()).invoice_reconciliation_receiver();
 
@@ -360,7 +378,7 @@ async fn invoice_reconciliation_round_trips_all_five_operations() {
 async fn a_record_posted_under_another_party_is_refused() {
     let server = start(VersionNumber::V2_3_0, 0).await;
     let c = client();
-    let peer = peer_at(&server.base, VersionNumber::V2_3_0);
+    let peer = peer_at(&server, VersionNumber::V2_3_0);
 
     // The POST URL names no owner, so the router must take it from the record itself.
     let record = sample::invoice_reconciliation_record("IR-X", "INV-1", &["CDR1"]).expect("valid");
@@ -383,7 +401,7 @@ async fn a_month_of_records_is_listed_across_pages() {
         server.peer.invoice_reconciliation.put(record);
     }
     let c = client();
-    let peer = peer_at(&server.base, VersionNumber::V2_3_0);
+    let peer = peer_at(&server, VersionNumber::V2_3_0);
     let all = c
         .peer(&peer, test_msp())
         .invoice_reconciliation()
@@ -444,16 +462,15 @@ async fn each_requester_reaches_the_invoice_reconciliation_sender_as_itself() {
     }
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("can bind");
-    let base =
+    let root =
         Url::new(format!("http://127.0.0.1:{}", listener.local_addr().expect("addr").port())).expect("valid");
+    let base = root.join("2.3.0");
     let tokens = Arc::new(InMemoryTokenStore::new());
     let other = PartyRef::new("DE", "XYZ").expect("valid party");
     tokens.insert(test_token("c"), registered_peer("emsp-a", vec![PartyRole::new(test_msp(), Role::Emsp)]));
     tokens.insert(test_token("x"), registered_peer("emsp-b", vec![PartyRole::new(other, Role::Emsp)]));
     let seen = Seen::default();
-    let app = OcpiRouter::new(VersionNumber::V2_3_0, base.clone(), tokens)
-        .invoice_reconciliation_sender(seen.clone())
-        .build();
+    let app = OcpiRouter::new(root, tokens).invoice_reconciliation_sender(seen.clone()).build();
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -471,4 +488,27 @@ async fn each_requester_reaches_the_invoice_reconciliation_sender_as_itself() {
         assert_eq!(answer["status_code"], 1000, "{answer}");
     }
     assert_eq!(*seen.0.lock().expect("lock"), ["emsp-a", "emsp-b"], "each request carries its own peer");
+}
+
+/// A Session's running cost is what a CPO patches most, and the one field of it the versions
+/// write differently: `{excl_vat}` in 2.2.1, `{before_taxes}` in 2.3.0. It translates on its own,
+/// so the patch crosses instead of being refused.
+#[tokio::test]
+async fn a_2_2_1_session_patch_of_the_cost_crosses_field_by_field() {
+    let server = start(VersionNumber::V2_2_1, 0).await;
+    let session = owned_by_partner(serde_json::to_value(sample::v2_2_1::session("S9").unwrap()).unwrap());
+    let url = server.base.join("receiver/sessions/DE/ABC/S9");
+    let put = raw(reqwest::Method::PUT, &url, &session).await;
+    assert_eq!(put["status_code"], 1000, "{put}");
+
+    let patch = serde_json::json!({
+        "kwh": 14.5,
+        "total_cost": {"excl_vat": 4.25, "incl_vat": 5.06},
+        "last_updated": "2024-03-01T10:00:00Z",
+    });
+    let answer = raw(reqwest::Method::PATCH, &url, &patch).await;
+    assert_eq!(answer["status_code"], 1000, "{answer}");
+    let stored = serde_json::to_value(server.peer.sessions.get("S9").expect("stored")).unwrap();
+    assert_eq!(stored["total_cost"]["before_taxes"].to_string(), "4.25", "{stored}");
+    assert!(stored["total_cost"].get("excl_vat").is_none(), "{stored}");
 }

@@ -9,14 +9,14 @@
 //! | [`types`] | *(always)* | `CiString`, `DateTime`, `Number`, `Url`, `Extensions`, validation, eMAID and EVSE ID parsing |
 //! | [`v2_3_0`] | `v2_3_0` | the OCPI 2.3.0 wire model as of **edition 2**, the text sent to CEN-CENELEC (core, Payments, Invoice Reconciliation); `bookings` adds the Bookings release branch |
 //! | [`v2_2_1`] | `v2_2_1` | the OCPI 2.2.1 wire model |
-//! | [`v2_1_1`] | `v2_1_1` | the OCPI 2.1.1 wire model |
+//! | [`v2_1_1`] | `v2_1_1` | the OCPI 2.1.1 wire model, and 2.1.1 partners in the client and server |
 //! | [`convert`] | `convert` | `Upgrade`/`Downgrade` between versions, with loss accounting |
 //! | [`transport`] | `transport` | envelope, headers, credentials tokens, pagination, routing, PATCH |
 //! | [`client`] | `client` | an async client over `reqwest`, with the registration handshake |
-//! | [`server`] | `server` | an `axum` router driven by one trait per module and interface |
+//! | [`server`] | `server` | one `axum` router for every served version, driven by one trait per module and interface |
 //! | [`hub`] | `hub` | routing, broadcast push, open routing, GET All, version bridging |
 //! | [`tariffs`] | `tariffs` | an auditable pricing engine over CDRs and Sessions |
-//! | [`testkit`] | `testkit` | sample objects, in-memory stores and a conformant mock peer |
+//! | [`testkit`] | `testkit` | sample and generated objects in every version, hostile mutations, in-memory stores and a conformant mock peer |
 //!
 //! # Four properties worth knowing about
 //!
@@ -36,8 +36,8 @@
 //!
 //! **The peer's OCPI version is not your problem.** [`client`], [`server`] and [`hub`] speak the
 //! canonical [`v2_3_0`] model and translate at the wire, so a 2.2.1 peer — most of the market —
-//! reads and writes as 2.3.0 objects, and anything that cannot cross is reported rather than
-//! dropped. See [`convert`].
+//! or a 2.1.1 one reads and writes as 2.3.0 objects, and anything that cannot cross, or had to be
+//! assumed, is reported rather than dropped. See [`convert`].
 //!
 //! # Getting started
 //!

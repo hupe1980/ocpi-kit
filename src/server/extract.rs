@@ -21,6 +21,19 @@ pub struct RequestContext {
     pub ids: RequestIds,
     /// The routing headers, when the module is a functional one and the peer sent them.
     pub routing: Option<RoutingHeaders>,
+    /// The URL of the endpoint this request arrived at, exactly as the version details advertise
+    /// it — `https://…/2.3.0/receiver/cdrs` for a CDR pushed to the Receiver interface.
+    ///
+    /// Build what you hand back from it rather than from configuration: the `Location` of a
+    /// created CDR (`endpoint.join_segment(&cdr.id)`), or the base of a pagination `Link`. It is
+    /// then right under any receiver prefix and any base URL the router was published at.
+    pub endpoint: crate::types::Url,
+    /// What translating the request body into the canonical model cost: empty when the peer
+    /// speaks the canonical version or nothing was lost.
+    ///
+    /// For an OCPI 2.1.1 peer this also names every value the translation had to assume — a
+    /// time zone, a token uid — so a handler can keep that fact with the object.
+    pub lossy: crate::convert::Lossy,
 }
 
 impl RequestContext {
@@ -83,6 +96,11 @@ where
     type Rejection = OcpiErrorResponse;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        // The router's edge authenticates once, to check the version and to translate; it leaves
+        // the platform here so the token is not resolved a second time.
+        if let Some(peer) = parts.extensions.get::<AuthenticatedPeer>() {
+            return Ok(Self(peer.clone()));
+        }
         let ids = RequestIds::from_headers_or_generate(&parts.headers);
         let header = header_str(&parts.headers, &AUTHORIZATION).ok_or_else(|| {
             OcpiErrorResponse::new(OcpiError::Unauthorized("no Authorization header".to_owned()))
@@ -286,6 +304,16 @@ pub trait AuthState: Send + Sync {
     fn tokens(&self) -> &dyn TokenStore;
     /// The interoperability profile to parse the `Authorization` header with.
     fn quirks(&self) -> &Quirks;
+}
+
+/// Shared state authenticates like the state it shares, so `State<Arc<MyHub>>` works.
+impl<T: AuthState + ?Sized> AuthState for std::sync::Arc<T> {
+    fn tokens(&self) -> &dyn TokenStore {
+        (**self).tokens()
+    }
+    fn quirks(&self) -> &Quirks {
+        (**self).quirks()
+    }
 }
 
 /// What [`Page`] needs from the router's state.

@@ -30,7 +30,8 @@
 
 use http::Method;
 
-use crate::convert::wire::ObjectKind;
+use crate::convert::legacy::Parties;
+use crate::convert::wire::{ObjectKind, bridgeable};
 use crate::transport::{CredentialsToken, OcpiError, OcpiRequest, Quirks};
 use crate::types::Url;
 use crate::v2_3_0::credentials::{Credentials, PartyRole};
@@ -80,11 +81,22 @@ impl Registration {
         // gave one and the conformant defaults otherwise.
         let quirks = self.quirks_override.clone().unwrap_or_default();
         let request = OcpiRequest::new(Method::GET, self.versions_url.clone(), ModuleId::Versions);
-        let versions: Vec<Version> = transport.send(&request, &self.token_a, &quirks).await?;
+        let mut unencoded_token = false;
+        let versions: Vec<Version> = match transport.send(&request, &self.token_a, &quirks).await {
+            // A platform from before OCPI 2.2 compares the token as it was issued and answers a
+            // Base64 one with 401. The version is not known yet, so try the older form once.
+            Err(OcpiError::Unauthorized(_)) if self.quirks_override.is_none() => {
+                unencoded_token = true;
+                let legacy = Quirks { send_unencoded_token: true, ..quirks };
+                transport.send(&request, &self.token_a, &legacy).await?
+            }
+            other => other?,
+        };
         Ok(Discovered {
             versions_url: self.versions_url,
             token_a: self.token_a,
             quirks_override: self.quirks_override,
+            unencoded_token,
             versions,
         })
     }
@@ -96,6 +108,8 @@ pub struct Discovered {
     versions_url: Url,
     token_a: CredentialsToken,
     quirks_override: Option<Quirks>,
+    /// The peer refused the Base64 token and answered the unencoded one.
+    unencoded_token: bool,
     versions: Vec<Version>,
 }
 
@@ -106,36 +120,17 @@ impl Discovered {
         &self.versions
     }
 
-    /// The newest version both sides can speak **and** the typed client can use.
+    /// The newest version both sides can speak: one the peer offers and this build can translate
+    /// to the canonical model the typed clients use.
     ///
-    /// Two questions hide behind "common version", and answering the wrong one produces a peer
-    /// that registers and then fails every call:
-    ///
-    /// * [`VersionNumber::is_supported`] asks whether this build has a *wire model* for a
-    ///   version. OCPI 2.1.1 passes.
-    /// * [`bridgeable`](crate::convert::wire::bridgeable) asks whether a document can be carried
-    ///   between that version and the canonical model the typed module clients speak. OCPI 2.1.1
-    ///   does **not** — it has no owner fields, no routing headers and no `Price`, so the
-    ///   crossing is a deployment decision rather than a translation.
-    ///
-    /// So a bridgeable version always wins, even over a newer one that is merely modelled. When
-    /// nothing bridges, the newest modelled version is still returned — the raw
-    /// [`ModuleClient`](super::ModuleClient) calls work against it — and
-    /// [`select_best`](Self::select_best) logs what that costs.
+    /// A version this build only models is never returned: the handshake could not write its
+    /// credentials, so offering it would end in a refusal after the peer was contacted.
     #[must_use]
     pub fn best_common_version(&self) -> Option<&Version> {
-        let usable = |v: &&Version| {
-            v.version.is_supported()
-                && crate::convert::wire::bridgeable(&v.version, &crate::CANONICAL_VERSION)
-        };
-        self.versions.iter().filter(usable).max_by(|a, b| a.version.cmp_by_release(&b.version)).or_else(
-            || {
-                self.versions
-                    .iter()
-                    .filter(|v| v.version.is_supported())
-                    .max_by(|a, b| a.version.cmp_by_release(&b.version))
-            },
-        )
+        self.versions
+            .iter()
+            .filter(|v| v.version.is_supported() && bridgeable(&v.version, &crate::CANONICAL_VERSION))
+            .max_by(|a, b| a.version.cmp_by_release(&b.version))
     }
 
     /// `GET` the details of the newest version both sides support.
@@ -146,17 +141,6 @@ impl Discovered {
     /// common — which is exactly the code the specification reserves for it.
     pub async fn select_best(self, transport: &Transport) -> Result<Selected, OcpiError> {
         let chosen = self.best_common_version().map(|v| v.version.clone());
-        if let Some(version) = chosen.as_ref()
-            && !crate::convert::wire::bridgeable(version, &crate::CANONICAL_VERSION)
-        {
-            tracing::warn!(
-                ocpi.peer_version = %version,
-                "the only version in common is one this build cannot translate to OCPI {}; the \
-                 typed module clients will refuse every call against this peer, and only the raw \
-                 ModuleClient methods are usable",
-                crate::CANONICAL_VERSION,
-            );
-        }
         let chosen = chosen.ok_or_else(|| OcpiError::Remote {
             status_code: crate::transport::StatusCode::UNSUPPORTED_VERSION,
             status_message: Some(format!(
@@ -179,10 +163,12 @@ impl Discovered {
                 status_code: crate::transport::StatusCode::UNSUPPORTED_VERSION,
                 status_message: Some(format!("peer does not offer OCPI {version}")),
             })?;
-        // Now that the version is known, the profile follows it unless the caller overrode it.
-        let quirks = self.quirks_override.clone().unwrap_or_else(|| Quirks::for_version(version));
+        // Now that the version is known, the profile follows it unless the caller overrode it. A
+        // peer that only answered the unencoded token keeps being sent it.
+        let mut quirks = self.quirks_override.clone().unwrap_or_else(|| Quirks::for_version(version));
+        quirks.send_unencoded_token |= self.unencoded_token;
         let request = OcpiRequest::new(Method::GET, entry.url.clone(), ModuleId::Versions);
-        let details: VersionDetails = transport.send(&request, &self.token_a, &quirks).await?;
+        let details = details_of(transport, &request, &self.token_a, &quirks, version).await?;
         Ok(Selected {
             versions_url: self.versions_url,
             token_a: self.token_a,
@@ -229,7 +215,12 @@ impl Selected {
     /// Call this before [`Selected::register`]; nothing has been sent to the peer yet, so
     /// stopping here is exactly what the specification asks for.
     pub fn require(&self, required: &[(ModuleId, InterfaceRole)]) -> Result<(), OcpiError> {
-        let missing = self.details.missing(required);
+        let mut missing = self.details.missing(required);
+        // OCPI 2.1.1 lists one endpoint per module and no role.
+        if self.version == VersionNumber::V2_1_1 {
+            missing
+                .retain(|(module, _)| !self.details.endpoints.iter().any(|e| e.identifier.matches(module)));
+        }
         if missing.is_empty() {
             return Ok(());
         }
@@ -266,8 +257,9 @@ impl Selected {
             ),
         })?;
         let request = self.credentials_request(Method::POST, url, credentials)?;
-        let theirs = self.their_credentials(transport, &request, &self.token_a).await?;
-        Ok(peer_from(self.version, self.quirks, self.versions_url, &self.details, &theirs))
+        let theirs = self.their_credentials(transport, &request, &self.token_a, credentials).await?;
+        let us = self.parties(credentials)?;
+        Ok(peer_from(self.version, self.quirks, self.versions_url, &self.details, &theirs, us))
     }
 
     /// `PUT {credentials}`, for a peer this party is already registered with.
@@ -292,8 +284,9 @@ impl Selected {
             status_message: Some("peer advertised no credentials endpoint".to_owned()),
         })?;
         let request = self.credentials_request(Method::PUT, url, credentials)?;
-        let theirs = self.their_credentials(transport, &request, current_token).await?;
-        Ok(peer_from(self.version, self.quirks, self.versions_url, &self.details, &theirs))
+        let theirs = self.their_credentials(transport, &request, current_token, credentials).await?;
+        let us = self.parties(credentials)?;
+        Ok(peer_from(self.version, self.quirks, self.versions_url, &self.details, &theirs, us))
     }
 
     /// A credentials request whose body is written in the version that was negotiated.
@@ -315,6 +308,25 @@ impl Selected {
         }
     }
 
+    /// Who this party is on the connection, which only OCPI 2.1.1 needs to be told.
+    ///
+    /// A 2.1.1 connection has one CPO and one eMSP, and flat credentials name one party, so the
+    /// credentials registered with must hold exactly one of the two roles.
+    fn parties(&self, credentials: &Credentials) -> Result<Option<Parties>, OcpiError> {
+        if self.version != VersionNumber::V2_1_1 {
+            return Ok(None);
+        }
+        let mut ours = credentials.party_roles().filter_map(|role| Parties::acting_as(&role));
+        match (ours.next(), ours.next()) {
+            (Some(parties), None) => Ok(Some(parties)),
+            _ => Err(OcpiError::Unsupported(
+                "an OCPI 2.1.1 connection has one CPO and one eMSP: register with credentials that hold \
+                 exactly one CPO or EMSP role"
+                    .to_owned(),
+            )),
+        }
+    }
+
     fn bridge_out(&self, credentials: &Credentials) -> Result<Option<serde_json::Value>, OcpiError> {
         if self.version == crate::CANONICAL_VERSION {
             return Ok(None);
@@ -322,7 +334,7 @@ impl Selected {
         let value = serde_json::to_value(credentials)
             .map_err(|e| OcpiError::Decode { path: "/".to_owned(), message: e.to_string() })?;
         let converted = ObjectKind::Credentials
-            .bridge(&crate::CANONICAL_VERSION, &self.version, value)
+            .bridge_with(&crate::CANONICAL_VERSION, &self.version, value, self.parties(credentials)?.as_ref())
             .map_err(|e| OcpiError::Unsupported(e.to_string()))?;
         if let Some(note) = converted.lossy.to_status_message() {
             tracing::warn!(ocpi.peer_version = %self.version, "{note}");
@@ -335,17 +347,47 @@ impl Selected {
         transport: &Transport,
         request: &OcpiRequest,
         token: &CredentialsToken,
+        ours: &Credentials,
     ) -> Result<Credentials, OcpiError> {
         if self.version == crate::CANONICAL_VERSION {
             return transport.send(request, token, &self.quirks).await;
         }
         let value: serde_json::Value = transport.send(request, token, &self.quirks).await?;
         let converted = ObjectKind::Credentials
-            .bridge(&self.version, &crate::CANONICAL_VERSION, value)
+            .bridge_with(&self.version, &crate::CANONICAL_VERSION, value, self.parties(ours)?.as_ref())
             .map_err(|e| OcpiError::Unsupported(e.to_string()))?;
         serde_json::from_value(converted.value)
             .map_err(|e| OcpiError::Decode { path: "/".to_owned(), message: e.to_string() })
     }
+}
+
+/// Version details as OCPI 2.1.1 writes them, in the canonical shape.
+///
+/// No `role` on a 2.1.1 endpoint; the specification advises SENDER where one is required.
+#[cfg(feature = "v2_1_1")]
+pub(super) fn details_from_2_1_1(legacy: crate::v2_1_1::versions::VersionDetails) -> VersionDetails {
+    let endpoints = legacy
+        .endpoints
+        .into_iter()
+        .map(|e| crate::v2_3_0::versions::Endpoint::new(e.identifier, InterfaceRole::Sender, e.url))
+        .collect();
+    VersionDetails::new(legacy.version, endpoints)
+}
+
+/// The peer's version details, read in the shape its version writes them.
+async fn details_of(
+    transport: &Transport,
+    request: &OcpiRequest,
+    token: &CredentialsToken,
+    quirks: &Quirks,
+    version: &VersionNumber,
+) -> Result<VersionDetails, OcpiError> {
+    #[cfg(feature = "v2_1_1")]
+    if *version == VersionNumber::V2_1_1 {
+        return transport.send(request, token, quirks).await.map(details_from_2_1_1);
+    }
+    let _ = version;
+    transport.send(request, token, quirks).await
 }
 
 fn peer_from(
@@ -354,6 +396,7 @@ fn peer_from(
     versions_url: Url,
     details: &VersionDetails,
     theirs: &Credentials,
+    us: Option<Parties>,
 ) -> Peer {
     let mut builder = Peer::builder(version, CredentialsToken::new_lenient(theirs.token.as_str()))
         .versions_url(versions_url)
@@ -364,6 +407,9 @@ fn peer_from(
     }
     if let Some(hub) = theirs.hub_party() {
         builder = builder.hub(hub);
+    }
+    if let Some(us) = us.map(|parties| parties.us()) {
+        builder = builder.acting_as(us.party, us.role);
     }
     builder.build()
 }
@@ -478,10 +524,32 @@ mod tests {
             versions_url: Url::new("https://e.com/versions").unwrap(),
             token_a: token("A"),
             quirks_override: None,
+            unencoded_token: false,
             versions,
         };
         // 3.0 is advertised but this crate cannot speak it, so 2.2.1 wins.
         assert_eq!(discovered.best_common_version().map(|v| v.version.clone()), Some(VersionNumber::V2_2_1));
+    }
+
+    /// A version this build models but cannot translate is not a version in common: selecting
+    /// it would end in a refused handshake after the peer was contacted.
+    #[test]
+    fn a_version_this_build_cannot_translate_is_never_selected() {
+        let only = |version: VersionNumber| Discovered {
+            versions_url: Url::new("https://e.com/versions").unwrap(),
+            token_a: token("A"),
+            quirks_override: None,
+            unencoded_token: false,
+            versions: vec![Version::new(version, Url::new("https://e.com/v").unwrap())],
+        };
+        assert_eq!(only(VersionNumber::V2_2).best_common_version(), None);
+        assert_eq!(only("3.0".into()).best_common_version(), None);
+        let legacy = only(VersionNumber::V2_1_1);
+        assert_eq!(
+            legacy.best_common_version().is_some(),
+            cfg!(feature = "v2_1_1"),
+            "2.1.1 is selected exactly when this build can translate it",
+        );
     }
 
     #[test]

@@ -43,9 +43,15 @@
 //! ([`ocpi_lenient_enum!`](crate::ocpi_lenient_enum)), a 2.3.0 `ConnectorType::Mcs` downgrades to
 //! a 2.2.1 `ConnectorType::Custom("MCS")` — same string on the wire, no data lost — and upgrades
 //! straight back. Only *fields that do not exist* in the older version are ever dropped.
+//!
+//! # OCPI 2.1.1
+//!
+//! 2.1.1 objects do not say who owns them, so that crossing also needs the connection's parties:
+//! see [`legacy`], and [`wire::ObjectKind::bridge_with`].
 
 use core::fmt;
 
+pub mod legacy;
 pub mod v2_2_1_v2_3_0;
 pub mod wire;
 

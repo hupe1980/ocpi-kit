@@ -90,7 +90,8 @@ impl<'a> ModuleClient<'a> {
     }
 
     fn request(&self, method: Method, url: Url) -> OcpiRequest {
-        OcpiRequest::new(method, url, self.module.clone()).routed(self.routing())
+        let request = OcpiRequest::new(method, url, self.module.clone()).routed(self.routing());
+        self.peer.placed(request)
     }
 
     /// Sends a request whose answer carries no data worth decoding: `Ok` on an OCPI success.
@@ -121,6 +122,14 @@ impl<'a> ModuleClient<'a> {
             "the peer does not implement the {} interface of the {} module",
             role, self.module
         ))
+    }
+
+    /// Refuses an operation OCPI 2.2 introduced before it is sent to a 2.1.1 peer.
+    fn since_2_2(&self, what: &str) -> Result<(), OcpiError> {
+        if *self.peer.version() == crate::VersionNumber::V2_1_1 {
+            return Err(OcpiError::Unsupported(format!("OCPI 2.1.1 has no {what}; it arrived in OCPI 2.2")));
+        }
+        Ok(())
     }
 
     /// `GET {url}`, decoding one object.
@@ -215,11 +224,11 @@ impl<'a> ModuleClient<'a> {
     /// object this endpoint carries, and [`OcpiError::Unsupported`] when this build has no
     /// conversions for the peer's version.
     pub async fn get_bridged<T: DeserializeOwned>(&self, url: Url, kind: ObjectKind) -> Result<T, OcpiError> {
-        let Some(theirs) = self.foreign_version() else { return self.get(url).await };
+        if self.foreign_version().is_none() {
+            return self.get(url).await;
+        }
         let value: serde_json::Value = self.get(url).await?;
-        let converted =
-            kind.bridge(theirs, &crate::CANONICAL_VERSION, value).map_err(|e| bridge_error(e, kind))?;
-        decode(converted.value)
+        decode(self.peer.inbound(kind, value).map_err(|e| bridge_error(e, kind))?.value)
     }
 
     /// `PUT {url}`, writing the body in the version the peer speaks.
@@ -267,43 +276,34 @@ impl<'a> ModuleClient<'a> {
         };
         let answer: serde_json::Value =
             self.transport.send(&request, self.peer.token(), self.peer.quirks()).await?;
-        let Some(kind) = response_kind else { return decode(answer) };
-        let converted =
-            kind.bridge(&theirs, &crate::CANONICAL_VERSION, answer).map_err(|e| bridge_error(e, kind))?;
-        decode(converted.value)
+        let Some(kind) = response_kind.filter(|k| k.differs(&theirs, &crate::CANONICAL_VERSION)) else {
+            return decode(answer);
+        };
+        decode(self.peer.inbound(kind, answer).map_err(|e| bridge_error(e, kind))?.value)
     }
 
     /// `PATCH {url}` against a peer on another version.
     ///
-    /// A merge patch is not an object, so it cannot be decoded, converted and re-encoded. It does
-    /// not have to be: a patch writing only fields the two versions agree about means the same
-    /// thing in both. One that writes a field they disagree about is refused, with the
+    /// A merge patch is not an object, so it is translated field by field
+    /// ([`ObjectKind::patch`]): a field both versions write the same way crosses unchanged, one
+    /// that translates on its own is translated, and any other refuses the patch with the
     /// specification's own GET → PUT recovery in the message.
     ///
     /// # Errors
     ///
     /// As [`ModuleClient::patch`], plus [`OcpiError::Unsupported`] when the patch writes a field
-    /// whose shape differs between the two versions.
+    /// that cannot cross alone.
     pub async fn patch_bridged<T>(
         &self,
         url: Url,
         patch: &Patch<T>,
         kind: ObjectKind,
     ) -> Result<(), OcpiError> {
-        if let Some(theirs) = self.foreign_version()
-            && !kind.patch_crosses_unchanged(&patch.fields())
-        {
-            return Err(OcpiError::Unsupported(format!(
-                "this PATCH writes {:?}, and a {kind} does not carry {} the same way in OCPI \
-                 {theirs} as in OCPI {}; a merge patch is not an object, so it cannot be \
-                 translated. GET the object and PUT it back instead, which is the recovery the \
-                 specification prescribes for a refused PATCH",
-                patch.fields(),
-                kind.divergent_fields().join(", "),
-                crate::CANONICAL_VERSION,
-            )));
-        }
-        self.patch(url, patch).await
+        let Some(theirs) = self.foreign_version() else { return self.patch(url, patch).await };
+        let translated = kind
+            .patch(&crate::CANONICAL_VERSION, theirs, patch.as_value().clone())
+            .map_err(|e| OcpiError::Unsupported(e.to_string()))?;
+        self.patch(url, &Patch::<T>::from_value(translated.value)).await
     }
 
     /// Crawls a list endpoint, translating every page into the canonical model.
@@ -325,19 +325,12 @@ impl<'a> ModuleClient<'a> {
         body: &T,
         kind: ObjectKind,
     ) -> Result<Option<serde_json::Value>, OcpiError> {
-        let Some(theirs) = self.foreign_version() else { return Ok(None) };
+        if self.foreign_version().is_none_or(|theirs| !kind.differs(&crate::CANONICAL_VERSION, theirs)) {
+            return Ok(None);
+        }
         let value = serde_json::to_value(body)
             .map_err(|e| OcpiError::Decode { path: "/".to_owned(), message: e.to_string() })?;
-        let converted =
-            kind.bridge(&crate::CANONICAL_VERSION, theirs, value).map_err(|e| bridge_error(e, kind))?;
-        if let Some(note) = converted.lossy.to_status_message() {
-            tracing::warn!(
-                ocpi.peer_version = %theirs,
-                ocpi.object = %kind,
-                "{note}",
-            );
-        }
-        Ok(Some(converted.value))
+        Ok(Some(self.peer.outbound(kind, value).map_err(|e| bridge_error(e, kind))?.value))
     }
 
     async fn expect_success(&self, request: OcpiRequest) -> Result<(), OcpiError> {
@@ -607,19 +600,21 @@ impl<'a> TokensSender<'a> {
             token_uid,
             token_type.as_ref().map(super::super::v2_3_0::tokens::TokenType::as_str),
         );
-        // The request is a `LocationReferences`, which is the same object in both versions;
+        // The request is a `LocationReferences`, which is the same object in every version;
         // the answer is an `AuthorizationInfo`, which is not.
-        match location {
-            Some(references) => {
-                self.0.post_bridged(url, references, None, Some(ObjectKind::AuthorizationInfo)).await
-            }
+        let kind = Some(ObjectKind::AuthorizationInfo);
+        let mut info: crate::v2_3_0::tokens::AuthorizationInfo = match location {
+            Some(references) => self.0.post_bridged(url, references, None, kind).await?,
             // The body is optional; an empty object keeps the Content-Type consistent.
-            None => {
-                self.0
-                    .post_bridged(url, &serde_json::json!({}), None, Some(ObjectKind::AuthorizationInfo))
-                    .await
-            }
+            None => self.0.post_bridged(url, &serde_json::json!({}), None, kind).await?,
+        };
+        // An OCPI 2.1.1 eMSP does not return the token, so the translation wrote a placeholder;
+        // the uid that was asked about is the one thing known about it.
+        if info.token.uid.as_str() == crate::convert::legacy::UNKNOWN_TOKEN {
+            info.token.uid = crate::types::CiString::new_lenient(token_uid);
+            info.token.contract_id = crate::types::CiString::new_lenient(token_uid);
         }
+        Ok(info)
     }
 }
 
@@ -702,18 +697,22 @@ impl<'a> CommandsClient<'a> {
         use crate::v2_3_0::commands::Command;
         let endpoint = self.0.receiver_endpoint().ok_or_else(|| self.0.missing(InterfaceRole::Receiver))?;
         let url = endpoint.base().join(command.command_type().as_str());
+        let answer = Some(ObjectKind::CommandResponse);
         match command {
-            // `CommandResponse` is the same object in every version; only two of the five
-            // request bodies carry a `Token`, and only that is translated.
-            Command::CancelReservation(c) => self.0.post_bridged(url, c, None, None).await,
+            // Two of the five request bodies carry a `Token`; the answer differs only for an
+            // OCPI 2.1.1 CPO, whose `CommandResponse` has no `timeout`.
+            Command::CancelReservation(c) => {
+                self.0.since_2_2("CANCEL_RESERVATION command")?;
+                self.0.post_bridged(url, c, None, answer).await
+            }
             Command::ReserveNow(c) => {
-                self.0.post_bridged(url, c.as_ref(), Some(ObjectKind::ReserveNow), None).await
+                self.0.post_bridged(url, c.as_ref(), Some(ObjectKind::ReserveNow), answer).await
             }
             Command::StartSession(c) => {
-                self.0.post_bridged(url, c.as_ref(), Some(ObjectKind::StartSession), None).await
+                self.0.post_bridged(url, c.as_ref(), Some(ObjectKind::StartSession), answer).await
             }
-            Command::StopSession(c) => self.0.post_bridged(url, c, None, None).await,
-            Command::UnlockConnector(c) => self.0.post_bridged(url, c, None, None).await,
+            Command::StopSession(c) => self.0.post_bridged(url, c, None, answer).await,
+            Command::UnlockConnector(c) => self.0.post_bridged(url, c, None, answer).await,
         }
     }
 
@@ -725,20 +724,21 @@ impl<'a> CommandsClient<'a> {
     ///
     /// # Errors
     ///
-    /// [`OcpiError::Unsupported`] for an OCPI 2.1.1 peer, which has no `CommandResult` (post a
-    /// 2.1.1 `CommandResponse` with [`ModuleClient::post`]); otherwise validation, URL policy,
-    /// transport and OCPI-level errors.
+    /// Validation, URL policy, transport and OCPI-level errors. An OCPI 2.1.1 eMSP is sent a
+    /// `CommandResponse`, which is what that version calls the asynchronous answer.
     pub async fn post_result(
         &self,
         response_url: &Url,
         result: &crate::v2_3_0::commands::CommandResult,
     ) -> Result<(), OcpiError> {
-        if matches!(self.0.peer.version(), crate::VersionNumber::V2_1_1 | crate::VersionNumber::V2_1) {
-            return Err(OcpiError::Unsupported(
-                "OCPI 2.1.1 has no CommandResult; post a 2.1.1 CommandResponse".to_owned(),
-            ));
+        match self.0.for_peer(result, ObjectKind::CommandResult)? {
+            Some(legacy) => {
+                check_outgoing(result, self.0.transport.config())?;
+                let request = self.0.request(Method::POST, response_url.clone()).with_body(&legacy)?;
+                self.0.send_ack(&request).await
+            }
+            None => self.0.post_result(response_url, result).await,
         }
-        self.0.post_result(response_url, result).await
     }
 }
 
@@ -782,6 +782,7 @@ impl<'a> SessionsSender<'a> {
         session_id: &str,
         preferences: &crate::v2_3_0::sessions::ChargingPreferences,
     ) -> Result<crate::v2_3_0::sessions::ChargingPreferencesResponse, OcpiError> {
+        self.0.since_2_2("charging preferences")?;
         let endpoint = self.0.sender_endpoint().ok_or_else(|| self.0.missing(InterfaceRole::Sender))?;
         check_outgoing(preferences, self.0.transport.config())?;
         let request =
@@ -1638,6 +1639,11 @@ fn bridge_error(error: BridgeError, kind: ObjectKind) -> OcpiError {
             path: "/".to_owned(),
             message: format!("the peer's OCPI {version} {kind} could not be read: {message}"),
         },
+        BridgeError::PartiesRequired { .. } => OcpiError::Unsupported(format!(
+            "an OCPI 2.1.1 {kind} does not say who owns it: build the Peer with PeerBuilder::acting_as, and \
+             with the party it registered"
+        )),
+        refused @ BridgeError::Refused { .. } => OcpiError::Unsupported(refused.to_string()),
     }
 }
 

@@ -71,7 +71,7 @@ call a module endpoint before discovery, or keep using `CREDENTIALS_TOKEN_A` aft
 See [Client](@/docs/layers/client.md).
 
 `select_best` negotiates the newest version you both speak — often OCPI 2.2.1, which is still most
-of the market. Nothing after that line changes: `location` above is a `v2_3_0::locations::Location`
+of the market, sometimes 2.1.1. Nothing after that line changes: `location` above is a `v2_3_0::locations::Location`
 either way, because the client translates at the wire. See
 [Versions and conversion](@/docs/concepts/versions.md).
 
@@ -81,11 +81,10 @@ With the `server` feature you implement one trait per module and interface, and 
 
 ```rust
 use ocpi_kit::server::{InMemoryTokenStore, OcpiRouter};
-use ocpi_kit::{types::Url, VersionNumber};
+use ocpi_kit::types::Url;
 
 let app = OcpiRouter::new(
-        VersionNumber::V2_3_0,
-        Url::new("https://cpo.example.com/ocpi/cpo/2.3.0")?,
+        Url::new("https://cpo.example.com/ocpi")?,
         std::sync::Arc::new(InMemoryTokenStore::new()),
     )
     .credentials(my_credentials_handler)
@@ -95,5 +94,6 @@ let app = OcpiRouter::new(
 axum::serve(tokio::net::TcpListener::bind("0.0.0.0:8080").await?, app).await?;
 ```
 
-`/versions` and the version-details endpoint are generated from exactly what was mounted, so
-discovery cannot disagree with reality. See [Server](@/docs/layers/server.md).
+The router answers `/ocpi/versions` and serves the modules under `/ocpi/2.3.0`; add
+`.versions([..])` to serve older partners from the same handlers. Discovery is generated from
+exactly what was mounted, so it cannot disagree with reality. See [Server](@/docs/layers/server.md).

@@ -36,6 +36,10 @@ peer, and this crate's test suite requires that this runner finds nothing wrong 
 The exit status is non-zero when anything **failed**, so it drops into CI as a partner-integration
 gate. `--no-fail` reports without failing the build.
 
+A registration is in one version, so a peer that serves several refuses your token on the others.
+The runner checks the newest version in common; name another with `--version 2.2.1`, or
+`Conformance::with_version`. Objects are validated against that version's own model.
+
 ## What this build supports
 
 OCPI 2.3.0 means **edition 2** (tag `2.3.0-ed2`, 23 November 2026), the text sent to CEN-CENELEC.
@@ -87,6 +91,7 @@ everything downstream for reasons that are hard to read.
 | `versions.nonempty` / `versions.unique` | at least one version, each listed once |
 | `versions.url` | every advertised URL passes the `UrlPolicy` |
 | `versions.common` | at least one version this build speaks |
+| `versions.requested` | the version you named is among them |
 | `details.get` / `details.data` / `details.version` | the details fetch, carry a payload, and name the version they were fetched for |
 | `endpoints.nonempty` / `endpoints.credentials` | at least one endpoint, and the credentials module among them — every implementation must have it |
 | `endpoints.unique` | no `(module, role)` pair listed twice |
