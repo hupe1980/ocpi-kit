@@ -9,10 +9,10 @@ A Rust toolkit for [OCPI](https://evroaming.org/ocpi/) (Open Charge Point Interf
 that carries EV roaming traffic between Charge Point Operators (CPO), e-Mobility Service Providers
 (eMSP) and roaming hubs.
 
-It is not only a set of types. `ocpi-kit` gives you the wire models for **OCPI 2.3.0 edition 2**
-(Payments and Invoice Reconciliation included), **2.2.1 and 2.1.1**, the transport envelope, an
-async client, an `axum` server, the pieces a **roaming hub** needs, an **auditable tariff engine**,
-invoice reconciliation, and a CLI — behind cargo features, in one crate.
+One crate, behind cargo features: the wire models for **OCPI 2.3.0 edition 2** (Payments and Invoice
+Reconciliation included), **2.2.1 and 2.1.1**, the transport envelope, an async client, an `axum`
+server, the pieces a **roaming hub** needs, an **auditable tariff engine**, invoice reconciliation
+and a CLI.
 
 ```console
 cargo add ocpi-kit
@@ -56,16 +56,9 @@ let mut tariffs = client.peer(&peer, me).tariffs().list(PageQuery::new())?;
 while let Some(tariff) = tariffs.next().await? { /* tariff.tax_included is TaxIncluded::No */ }
 ```
 
-A 2.2.1 `Tariff` has no `tax_included`, which 2.3.0 made **required** — so a library that models both
-versions and translates neither cannot decode most of the market.
-
-**An answer about money comes with its argument.** `CostBreakdown` does not report a total; it
-reports which quantity was billed per dimension, what `step_size` did to it, which Tariff Element
-and Price Component priced it and why that element was selected — then audits the CDR it is
-pricing, so a plausible total from a malformed CDR is reported rather than served. Beside the
-engine sit a **linter**, for tariffs that are conformant and still not what their author meant, and
-a **verifier**, which checks a CDR against its own tariff *and* against its own Charging Periods.
-That is what lets two parties compare reasoning instead of comparing totals and each insisting.
+**An answer about money comes with its argument.** `CostBreakdown` says which quantity was billed per
+dimension, what `step_size` did to it, and which Price Component priced it and why. It also audits
+the CDR it prices, so two parties compare reasoning instead of totals.
 
 ## What is in the box
 
@@ -87,8 +80,8 @@ That is what lets two parties compare reasoning instead of comparing totals and 
 | `schema` | `schema` | `JsonSchema` for every wire type |
 | `ocpi` CLI | `cli` | `validate`, `versions`, `pull`, `price`, `reconcile`, `lint`, `convert`, `conformance`, `serve-mock`, `schema` |
 
-Default features are `v2_3_0`, `v2_2_1` and `transport`. `full` turns on everything except the CLI.
-`exact-json` makes the JSON boundary itself exact — every number read from and written as its
+Default features are `v2_3_0`, `v2_2_1` and `transport`. `full` turns on everything except the CLI and
+`exact-json`, which makes the JSON boundary itself exact: every number read from and written as its
 literal, no float in between ([numbers](https://hupe1980.github.io/ocpi-kit/docs/concepts/numbers/)).
 
 ## Client
@@ -167,7 +160,8 @@ router handles the rest:
 * **Every version you serve.** Handlers are written against `v2_3_0`; the router upgrades each
   request and downgrades each response at the edge, for 2.2.1 and (with `serve_2_1_1_as`) 2.1.1.
   A partner may only call the version it registered, and `context.lossy` tells your handler what
-  the translation lost or assumed.
+  the translation lost or assumed. Pushing to a 2.1.1 partner? `put_session_at` and `post_at`
+  [embed the real Location](https://hupe1980.github.io/ocpi-kit/docs/concepts/versions/#sessions-and-cdrs-embed-a-location).
 * **The callback URLs OCPI leaves to you.** Charging Profiles' `ChargingProfileResult` and
   `ClearProfileResult` are the same JSON shape, so only the `response_url` can tell them apart. The
   router mounts one path per result kind and `server::CallbackUrls` builds the matching URLs; the
@@ -201,16 +195,10 @@ let breakdown = PricingEngine::new().price(&session, &tariffs)?;
 assert_eq!(breakdown.total_excl_vat.to_string(), "5.00");
 ```
 
-The arithmetic is exact, and what the specification leaves open — rounding, and `step_size`, which
-OCPI 3.0 removes — are settings on `PricingPolicy`. The engine reads **`tax_included`**, so a
-tax-inclusive price is not billed with the tax added a second time; where no rate is named, a
-`TaxIncludedWithoutRate` note says the net figure is not derivable. The tax lines always sum to
-exactly `total_incl - total_excl`, a property test under all three readings of `tax_included`.
+The arithmetic is exact, rounding and `step_size` are settings on `PricingPolicy`, and the engine
+reads **`tax_included`**, so a tax-inclusive price is not taxed twice.
 
-It also **audits the CDR it is pricing**. A Charging Period that outlasts the Price Component
-pricing it breaks the rule *"A CPO SHALL at least start (and add) a ChargingPeriod every
-moment/event that has relevance for the total costs of a CDR"*. The engine prices it at the rate
-that applied when it began — there is nothing better to do with the data — and then **says so**:
+It also **audits the CDR it is pricing**, such as a Charging Period that spans a price change:
 
 ```console
 $ ocpi price cdr.json --tariff tariff.json
@@ -225,8 +213,8 @@ error: the CDR did not reconcile; see the breakdown above
 ```
 
 The total agrees and the CDR is still malformed, so the command exits 1. `verify_cdr` also checks
-the CDR against **itself** — `total_energy`, `total_parking_time` and `total_time` against its own
-Charging Periods and timestamps — which needs no tariff and admits no interpretation.
+the CDR against its own Charging Periods and timestamps
+([tariffs](https://hupe1980.github.io/ocpi-kit/docs/layers/tariffs/)).
 
 ## Linting a tariff
 
@@ -319,9 +307,8 @@ On top: property tests for the laws the crate relies on, seven fuzz targets seed
 examples (one decodes every object in the model), mutation testing over the pricing engine,
 misbehaving mock peers, a hub relaying to real servers asserting on the headers they received,
 every advertised endpoint called under five router layouts, and the conformance runner pointed at
-this crate's own server. Clippy `pedantic`, every feature pair, `cargo deny`. Exact arithmetic costs about 9× an
-`f64` add, under 2% of decoding the page it arrived on.
-See [how it is verified](https://hupe1980.github.io/ocpi-kit/docs/reference/verification/) and
+this crate's own server. Exact arithmetic costs about 9× an `f64` add, under 2% of decoding the
+page it arrived on. See [how it is verified](https://hupe1980.github.io/ocpi-kit/docs/reference/verification/) and
 [spec traceability](https://hupe1980.github.io/ocpi-kit/docs/reference/traceability/).
 
 ## Documentation

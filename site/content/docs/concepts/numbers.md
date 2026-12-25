@@ -2,6 +2,9 @@
 title = "Numbers and money"
 weight = 20
 description = "Why every OCPI number in ocpi-kit is an exact Rust decimal, never a float, and how the exact-json feature handles the JSON boundary."
+
+[extra]
+seo_title = "Exact OCPI prices in Rust, without floats"
 +++
 
 Every OCPI `number` in this crate is `types::Number`, a wrapper around `rust_decimal::Decimal`.

@@ -186,7 +186,7 @@ macro_rules! bridge_kinds {
                 }
             }
 
-            fn downgrade(self, value: Value) -> Result<Converted<Value>, BridgeError> {
+            pub(super) fn downgrade(self, value: Value) -> Result<Converted<Value>, BridgeError> {
                 match self {
                     $(Self::$kind => down::<$new, $old>(self, value),)*
                     Self::CommandResponse | Self::CommandResult => Ok(Converted::lossless(value)),

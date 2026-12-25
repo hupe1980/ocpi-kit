@@ -2,6 +2,9 @@
 title = "Hub"
 weight = 40
 description = "Build an OCPI roaming hub in Rust: authenticated ingress, OCPI-from checks, direct relay, broadcast push, open routing, GET All and 2.2.1 ↔ 2.3.0 version bridging."
+
+[extra]
+seo_title = "Build an OCPI roaming hub in Rust"
 +++
 
 The `hub` feature is the part of an OCPI roaming hub that sits between CPOs and eMSPs. It checks

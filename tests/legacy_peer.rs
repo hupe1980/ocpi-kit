@@ -9,9 +9,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use ocpi_kit::client::{ClientConfig, Conformance, OcpiClient, Outcome, Registration};
+use ocpi_kit::client::{ClientConfig, Conformance, OcpiClient, Outcome, Peer, Registration};
 use ocpi_kit::convert::Lossy;
-use ocpi_kit::convert::legacy::Parties;
+use ocpi_kit::convert::legacy::{ASSUMED_RATING, Parties};
 use ocpi_kit::convert::wire::ObjectKind;
 use ocpi_kit::server::{Created, Handled, LocationsReceiver, OcpiRouter, RequestContext};
 use ocpi_kit::testkit::{MockPeer, sample, test_cpo, test_msp, test_token};
@@ -20,7 +20,7 @@ use ocpi_kit::types::{PartyRef, Url, Validate};
 use ocpi_kit::v2_3_0::credentials::PartyRole;
 use ocpi_kit::v2_3_0::locations::{Connector, Evse, Location};
 use ocpi_kit::v2_3_0::types::Role;
-use ocpi_kit::{VersionNumber, v2_1_1};
+use ocpi_kit::{InterfaceRole, ModuleId, VersionNumber, v2_1_1};
 use serde_json::{Value, json};
 
 const V2_1_1: VersionNumber = VersionNumber::V2_1_1;
@@ -96,6 +96,7 @@ async fn start(role: Role, versions: &[VersionNumber]) -> Running {
         .locations_receiver(locations)
         .tariffs_sender(peer.clone())
         .sessions_sender(peer.clone())
+        .sessions_receiver(peer.clone())
         .cdrs_sender(peer.clone())
         .cdrs_receiver(peer.clone())
         .tokens_sender(peer.clone())
@@ -213,18 +214,9 @@ async fn a_2_1_1_platform_pulls_and_is_pushed_objects_in_its_own_shape() {
     let (_, cdrs) =
         legacy(reqwest::Method::GET, &cpo.root.join("2.1.1/cdrs"), "test-token-2.1.1", None).await;
     let cdr = &cdrs["data"][0];
-    let read: v2_1_1::Cdr = serde_json::from_value(cdr.clone()).expect("a 2.1.1 CDR");
+    // Valid 2.1.1, although a CDR does not record all that 2.1.1 requires; the account below says so.
+    let read: v2_1_1::Cdr = typed(cdr);
     assert_eq!(read.id.as_str(), "CDR1");
-    // A CDR does not record the connector's voltage and amperage; 2.1.1 wants them, so they are
-    // written as 0, and that is the only thing a strict reader finds — and the account names.
-    let violations = read.validate().expect_err("voltage and amperage 0");
-    assert!(
-        violations
-            .as_slice()
-            .iter()
-            .all(|v| v.pointer.ends_with("/voltage") || v.pointer.ends_with("/amperage")),
-        "{violations}"
-    );
     assert!(cdr.get("stop_date_time").is_some() && cdr.get("end_date_time").is_none(), "{cdr}");
     assert!(cdr["total_cost"].is_number() || cdr["total_cost"].is_string(), "a bare cost: {cdr}");
     assert!(cdr["location"]["evses"][0]["connectors"][0].is_object(), "the Location itself: {cdr}");
@@ -244,6 +236,9 @@ async fn a_2_1_1_platform_pulls_and_is_pushed_objects_in_its_own_shape() {
     let (_, tariffs) =
         legacy(reqwest::Method::GET, &cpo.root.join("2.1.1/tariffs"), "test-token-2.1.1", None).await;
     let _: v2_1_1::Tariff = typed(&tariffs["data"][0]);
+    let (_, sessions) =
+        legacy(reqwest::Method::GET, &cpo.root.join("2.1.1/sessions"), "test-token-2.1.1", None).await;
+    let _: v2_1_1::Session = typed(&sessions["data"][0]);
 }
 
 #[tokio::test]
@@ -389,6 +384,99 @@ async fn the_newest_version_both_sides_speak_is_selected() {
     assert_eq!(discovered.best_common_version().map(|v| &v.version), Some(&V2_3_0));
 }
 
+/// `msp`, which serves `version` only, as the CPO of the samples knows it once registered.
+fn registered_at(msp: &Running, version: &VersionNumber) -> Peer {
+    let base = msp.root.join(version.as_str());
+    Peer::builder(version.clone(), CredentialsToken::new("test-token-c").unwrap())
+        .endpoint(ModuleId::Sessions, InterfaceRole::Receiver, base.join("receiver/sessions"))
+        .endpoint(ModuleId::Cdrs, InterfaceRole::Receiver, base.join("receiver/cdrs"))
+        .role(test_msp(), Role::Emsp)
+        .acting_as(test_cpo(), Role::Cpo)
+        .build()
+}
+
+#[tokio::test]
+async fn a_session_push_reaches_a_2_1_1_partner_with_and_without_its_location() {
+    let msp = start(Role::Emsp, &[V2_1_1]).await;
+    let (client, peer) = (client(), registered_at(&msp, &V2_1_1));
+    let sessions = client.peer(&peer, test_cpo()).sessions_receiver();
+    let location = sample::location("LOC1").unwrap();
+    for (id, at) in [("S-1", None), ("S-2", Some(&location))] {
+        let session = sample::session(id).unwrap();
+        match at {
+            None => sessions.put_session(&test_cpo(), &session).await,
+            Some(at) => sessions.put_session_at(&test_cpo(), &session, at).await,
+        }
+        .expect("a 2.1.1 partner accepts the Session");
+        let stored = msp.peer.sessions.get(id).expect("the partner stored it");
+        assert_eq!(
+            (stored.location_id, stored.evse_uid, stored.connector_id),
+            (session.location_id, session.evse_uid, session.connector_id)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_location_the_object_does_not_name_is_refused_before_anything_is_sent() {
+    for version in [V2_1_1, V2_3_0] {
+        let msp = start(Role::Emsp, std::slice::from_ref(&version)).await;
+        let (client, peer) = (client(), registered_at(&msp, &version));
+        let elsewhere = sample::location("LOC2").unwrap();
+        let ours = client.peer(&peer, test_cpo());
+        let session = sample::session("S-1").unwrap();
+        let error = ours.sessions_receiver().put_session_at(&test_cpo(), &session, &elsewhere).await;
+        let error = error.expect_err("LOC2 is not where the session was");
+        assert!(error.to_string().contains("/location_id") && !error.was_answered(), "{error}");
+        let error = ours.cdrs().post_at(&sample::cdr("C-1").unwrap(), &elsewhere).await;
+        let error = error.expect_err("LOC2 is not where the session was");
+        assert!(error.to_string().contains("/cdr_location/id") && !error.was_answered(), "{error}");
+        assert!(msp.peer.sessions.get("S-1").is_none() && msp.peer.cdrs.get("C-1").is_none());
+    }
+}
+
+/// The bodies as they leave the client, recorded by a server that says yes to everything.
+#[tokio::test]
+async fn only_a_2_1_1_partner_is_sent_the_location() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+
+    let server = MockServer::start().await;
+    let yes = json!({"status_code": 1000, "timestamp": "2024-01-15T10:00:00Z"});
+    Mock::given(any()).respond_with(ResponseTemplate::new(200).set_body_json(yes)).mount(&server).await;
+    let root = Url::new(server.uri()).unwrap();
+    let client = client();
+    let (session, cdr) = (sample::session("S-1").unwrap(), sample::cdr("C-1").unwrap());
+    let location = sample::location("LOC1").unwrap();
+    for version in [V2_1_1, VersionNumber::V2_2_1, V2_3_0] {
+        let peer = Peer::builder(version.clone(), CredentialsToken::new("t").unwrap())
+            .endpoint(ModuleId::Sessions, InterfaceRole::Receiver, root.join("sessions"))
+            .endpoint(ModuleId::Cdrs, InterfaceRole::Receiver, root.join("cdrs"))
+            .role(test_msp(), Role::Emsp)
+            .acting_as(test_cpo(), Role::Cpo)
+            .build();
+        let ours = client.peer(&peer, test_cpo());
+        ours.sessions_receiver().put_session(&test_cpo(), &session).await.unwrap();
+        ours.sessions_receiver().put_session_at(&test_cpo(), &session, &location).await.unwrap();
+        ours.cdrs().post(&cdr).await.unwrap();
+        ours.cdrs().post_at(&cdr, &location).await.unwrap();
+        let sent = server.received_requests().await.expect("recording");
+        let sent: Vec<Value> = sent.iter().map(|r| serde_json::from_slice(&r.body).unwrap()).collect();
+        let [plain, placed, plain_cdr, placed_cdr] = &sent[sent.len() - 4..] else { unreachable!() };
+        if version == V2_1_1 {
+            assert_eq!(plain["location"]["address"], "");
+            assert_eq!(placed["location"]["address"], location.address.as_str());
+            let used = &placed["location"]["evses"];
+            assert_eq!(used.as_array().map(Vec::len), Some(1));
+            assert_eq!(used[0]["connectors"].as_array().map(Vec::len), Some(1));
+            let volts = |cdr: &Value| cdr["location"]["evses"][0]["connectors"][0]["voltage"].clone();
+            assert_eq!(volts(plain_cdr), ASSUMED_RATING);
+            assert_eq!(volts(placed_cdr), used[0]["connectors"][0]["voltage"]);
+            assert_ne!(volts(placed_cdr), ASSUMED_RATING);
+        } else {
+            assert_eq!((plain, plain_cdr), (placed, placed_cdr), "OCPI {version}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The conformance runner, told which version the token is registered in
 // ---------------------------------------------------------------------------------------------
@@ -405,20 +493,14 @@ async fn the_conformance_runner_checks_the_version_it_is_told_to() {
             let report = run.clone().with_version(version.clone()).run(client().transport()).await;
             assert_eq!(report.version.as_ref(), Some(version), "{report}");
             assert!(!report.has_failures(), "{role:?} in {version}:\n{report}");
-            // Each version is held to its own model. What a 2.1.1 Session and CDR lack is what the
-            // canonical objects never carried: the Location's connectors and their ratings.
+            // Each version is held to its own model.
             let warned: Vec<&str> = report
                 .checks
                 .iter()
                 .filter(|c| c.outcome == Outcome::Warn)
                 .map(|c| c.title.as_str())
                 .collect();
-            let expected: &[&str] = if (role, version) == (Role::Cpo, &V2_1_1) {
-                &["sessions objects conform", "cdrs objects conform"]
-            } else {
-                &[]
-            };
-            assert_eq!(warned, expected, "{role:?} in {version}:\n{report}");
+            assert!(warned.is_empty(), "{role:?} in {version}: {warned:?}\n{report}");
             assert!(
                 report.checks.iter().any(|c| c.id == "module.objects" && c.outcome == Outcome::Pass),
                 "objects were read and validated:\n{report}"

@@ -2,6 +2,9 @@
 title = "Server"
 weight = 30
 description = "The ocpi-kit OCPI server: one axum router for every OCPI version you serve, one trait per module and interface, discovery generated from what is mounted."
+
+[extra]
+seo_title = "OCPI server in Rust with axum"
 +++
 
 An OCPI server: one trait per module and interface, mounted onto an `axum::Router`.
@@ -232,6 +235,5 @@ is this crate's type for "an object with fields left out"; read it with `as_valu
 The [testkit](@/docs/layers/testkit.md) gives you validated sample objects, in-memory stores with
 spec-accurate pagination, and `MockPeer` to point your client at.
 
-Drive your server with the `ocpi-kit` client over a real socket, as this repository's own tests do.
-A router mount and a URL builder are two independent statements about one path, in different files;
-unit tests on either side pass happily while the two disagree.
+Drive your server with the `ocpi-kit` client over a real socket: a unit test on one side cannot
+notice that a route and the URL built for it disagree.

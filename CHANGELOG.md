@@ -6,6 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.12.1] — 2026-12-25
+
+Sessions reach OCPI 2.1.1 partners, with the real Location when you have it.
+
+### Fixed
+
+- **A Session pushed to a 2.1.1 partner was refused.** Its embedded EVSE had no connector, which
+  2.1.1 requires; this crate's own 2.1.1 endpoint answered `2001`. The connector now carries the
+  Session's `connector_id`, and every other value it needs is reported as assumed.
+- **A CDR written for 2.1.1 failed validation.** The connector's unknown voltage and amperage were
+  written as 0. They are now `convert::legacy::ASSUMED_RATING`, 1, and still reported.
+- The loss account of a CDR now also names an assumed location type and an empty postal code.
+- `testkit`: 2.1.1 Sessions and CDRs embed only the EVSE and connector used, as the edge writes them.
+
+### Added
+
+- `SessionsReceiver::put_session_at` and `CdrsClient::post_at` take the Location the object names.
+  A 2.1.1 partner receives it, cut down to the EVSE and connector used; a CDR takes only the location type,
+  voltage and amperage from it. Later versions receive the same body as before. A Location with
+  another id is refused before anything is sent.
+- `convert::legacy::Parties::at` does the same for a conversion you call yourself.
+
 ## [0.12.0] — 2026-12-25
 
 OCPI 2.1.1 partners are served and called from the canonical model, one router serves every
@@ -664,7 +686,8 @@ extract the specification's own examples into the round-trip suite.
 
 Name reservation. No functionality.
 
-[Unreleased]: https://github.com/hupe1980/ocpi-kit/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/hupe1980/ocpi-kit/compare/v0.12.1...HEAD
+[0.12.1]: https://github.com/hupe1980/ocpi-kit/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.9.0...v0.10.0

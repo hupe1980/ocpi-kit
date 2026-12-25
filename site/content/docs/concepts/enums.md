@@ -2,6 +2,9 @@
 title = "Enums, open and closed"
 weight = 30
 description = "How ocpi-kit models OCPI closed enums, OpenEnums and values a peer invented, with Custom variants that survive and get reported."
+
+[extra]
+seo_title = "OCPI enums and OpenEnums in Rust"
 +++
 
 OCPI 2.3.0 distinguishes two kinds of enumeration, and the distinction has real consequences.

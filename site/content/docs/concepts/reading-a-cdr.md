@@ -2,6 +2,9 @@
 title = "Reading a CDR"
 weight = 60
 description = "Reading an OCPI CDR correctly: charging period boundaries, signed metering data, token and eMAID identity, and delivery latency."
+
+[extra]
+seo_title = "How to read an OCPI CDR"
 +++
 
 A CDR is the billing record: *"Because a CDR is for billing purposes, it cannot be changed or

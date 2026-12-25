@@ -2,6 +2,9 @@
 title = "Extensions"
 weight = 40
 description = "How ocpi-kit keeps unknown OCPI JSON fields verbatim in an Extensions map, so a hub forwards vendor data without losing it."
+
+[extra]
+seo_title = "OCPI vendor extensions and unknown fields"
 +++
 
 OCPI 2.3.0 has a chapter about extensibility, and it asks implementations to tolerate values and

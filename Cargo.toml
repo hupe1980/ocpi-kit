@@ -6,7 +6,7 @@ default-members = ["."]
 
 [package]
 name = "ocpi-kit"
-version = "0.12.0"
+version = "0.12.1"
 edition = "2024"
 rust-version = "1.96"
 description = "OCPI (Open Charge Point Interface) for Rust and EV roaming: exact models for OCPI 2.3.0 edition 2, 2.2.1 and 2.1.1, async client, axum server, roaming hub, invoice reconciliation, eMAID and EVSE ID parsing, and an auditable tariff engine."
@@ -149,7 +149,7 @@ exact-json = ["serde_json/arbitrary_precision"]
 ## The `ocpi` command line tool.
 cli = ["full", "dep:clap"]
 
-## Everything except the CLI binary.
+## Everything except the CLI binary and `exact-json`, which is build-wide.
 full = [
     "v2_1_1",
     "v2_2_1",

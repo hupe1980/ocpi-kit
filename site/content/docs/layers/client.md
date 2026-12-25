@@ -2,6 +2,9 @@
 title = "Client"
 weight = 20
 description = "The ocpi-kit async OCPI client in Rust: the credentials handshake as a typestate, typed module clients, paginated crawls and retries."
+
+[extra]
+seo_title = "Async OCPI client in Rust"
 +++
 
 An async OCPI client over `reqwest`: the registration handshake as a typestate, typed module
@@ -41,20 +44,19 @@ let one = locations.get("LOC1").await?;
 let mut all = locations.list(PageQuery::new())?;
 ```
 
-Sender and Receiver interfaces are separate types — `LocationsSender` and `LocationsReceiver` —
-because they are different interfaces with different URL shapes and different methods, and mixing
-them up is a class of bug worth removing.
+Sender and Receiver interfaces are separate types, `LocationsSender` and `LocationsReceiver`,
+because their URLs and methods differ.
 
-Every one takes and returns `v2_3_0` objects, **whatever version the peer speaks**: a 2.2.1 CPO
-answers `GET {locations}` with 2.2.1 Locations and what arrives here is a
-`v2_3_0::locations::Location`; a `PUT` goes back out as 2.2.1. Load-bearing rather than convenient —
-2.3.0 made `Tariff.tax_included` required and 2.2.1 does not have it, so without the translation a
-typed pull from most peers in the field fails on the first object. The handshake is bridged too.
+Every one takes and returns `v2_3_0` objects, **whatever version the peer speaks**: a 2.2.1 CPO's
+Locations arrive as `v2_3_0::locations::Location`, and a `PUT` goes back out as 2.2.1. The
+handshake is translated too.
 
 A partner on **OCPI 2.1.1** works the same way (`v2_1_1` feature). `select_best` only picks a
 version this build can translate, the handshake sends flat credentials and the token as 2.1.1
 writes it, and the `Peer` remembers which role you registered in, because a 2.1.1 object does not
 say who owns it. Rebuilding a `Peer` from storage? `Peer::builder(..).acting_as(my_party, role)`.
+A 2.1.1 Session or CDR embeds its Location: push with `put_session_at` and `post_at` to
+[send the real one](@/docs/concepts/versions.md#sessions-and-cdrs-embed-a-location).
 
 A field that cannot cross logs its JSON Pointer through `tracing` — a warning for 2.2.1, `debug` for
 2.1.1, where every object loses something. A `PATCH` is translated field by field, and refused
@@ -64,7 +66,7 @@ before it is sent when a field cannot cross alone. See
 `ModuleClient`'s own `get`/`put`/`post`/`patch`/`list` are the escape hatch: they decode exactly the
 type you name and translate nothing.
 
-A `PeerSession` — `client.peer(&peer, me)`, bound once — gives a typed client for every module the crate models a protocol for:
+A `PeerSession` (`client.peer(&peer, me)`, bound once) gives a typed client for every module:
 
 | | |
 |---|---|
@@ -76,11 +78,12 @@ A `PeerSession` — `client.peer(&peer, me)`, bound once — gives a typed clien
 | `cpo.commands()` | send a command, and await its result at a URL you serve |
 | `cpo.charging_profiles()` | set, read and clear a profile on a session |
 | `cpo.hub_client_info()` | who a hub says is connected |
-| `cpo.payments()` | terminals and financial advice confirmations, from either side. Part of 2.3.0 since edition 2 |
+| `cpo.payments()` | terminals and financial advice confirmations, from either side |
 | `cpo.invoice_reconciliation()` / `cpo.invoice_reconciliation_receiver()` | pull Invoice Reconciliation Records, and `POST`, `PUT` or `DELETE` them on the invoice's receiver — see [Reconciling an invoice](@/docs/concepts/invoice-reconciliation.md) |
 
-Anything else — the `bookings` branch module, or a peer's vendor module — goes through `peer.module(…)`, the untyped `ModuleClient`, which still gives you the
-envelope, the routing headers, the retry rule and the URL policy.
+Anything else, such as the `bookings` branch module or a vendor module, goes through
+`peer.module(…)`, the untyped `ModuleClient`, with the same envelope, routing headers, retry rule
+and URL policy.
 
 Each of these calls a `Peer`'s **discovered** endpoints. A module the peer never advertised is an
 error before a request is made, rather than a 404 from a URL this crate invented.
@@ -104,12 +107,10 @@ It also applies the concurrency correction the specification asks for:
 > request. It is advised to redo the previous GET with the `offset` lowered by 1 (if the `offset`
 > was not 0) and after that continue crawling the 'next' page links.*
 
-The GET to redo is the one that **noticed** the drop, and its objects are discarded: an object
-before the crawl's window is gone, so everything after it slid down by one and the object now at
-`offset - 1` would otherwise be skipped. Redoing the *previous* page instead — the other reading of
-that sentence — re-emits a whole page the caller has already been handed. `PageStream::corrections()`
-reports how many times it happened, so a pull over a result set that keeps shifting is visible rather
-than silent.
+The GET to redo is the one that **noticed** the drop: everything after the removed object slid down
+by one, and the object now at `offset - 1` would otherwise be skipped. Its first answer is
+discarded, so no object is handed out twice. `PageStream::corrections()` counts how often it
+happened.
 
 ## Retries
 
@@ -119,11 +120,8 @@ Only `GET` is retried, because the specification says so:
 > request fails or times out, the client should not queue the message and retry the same message
 > again later.*
 
-The delay is exponential with **equal jitter** — drawn from the upper half of the interval — and
-the draw is seeded from the request's own `X-Request-ID`, which is a fresh UUID. That detail is
-the point of jitter: a schedule computed from the attempt number alone is identical on every
-client in a fleet, so a peer that has just come back from an outage is hit by all of them at the
-same instant. Jitter that every client computes the same way is not jitter.
+The delay is exponential with **equal jitter**, seeded from the request's own `X-Request-ID`, so a
+fleet of clients does not hit a recovering peer at the same instant.
 
 A `429 Too Many Requests` becomes `OcpiError::TooManyRequests { retry_after }`, read from
 `Retry-After` (seconds or an HTTP date). A `GET` is retried no sooner than it asks; a hint longer

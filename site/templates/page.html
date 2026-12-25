@@ -68,6 +68,19 @@
   "author": { "@type": "Person", "name": "{{ config.extra.author }}" }
 }
 </script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "BreadcrumbList",
+  "itemListElement": [
+    { "@type": "ListItem", "position": 1, "name": "Docs", "item": "{{ get_url(path='@/docs/_index.md') | safe }}" },
+    {%- if section %}
+    { "@type": "ListItem", "position": 2, "name": {{ section.title | json_encode | safe }}, "item": "{{ section.permalink | safe }}" },
+    {%- endif %}
+    { "@type": "ListItem", "position": {% if section %}3{% else %}2{% endif %}, "name": {{ page.title | json_encode | safe }} }
+  ]
+}
+</script>
 {%- if page.extra.faq %}
 <script type="application/ld+json">
 {

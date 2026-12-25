@@ -79,6 +79,19 @@
       </p>
       <a class="card-link" href="{{ get_url(path='@/docs/concepts/versions.md') }}">Versions →</a>
     </article>
+
+    <article class="card">
+      <h3>A price comes with its argument</h3>
+      <p>
+        <code>CostBreakdown</code> says which quantity was billed per dimension, what
+        <code>step_size</code> did to it, and which tariff element priced it and why. It also
+        audits the CDR it prices.
+      </p>
+      <p class="card-note">
+        Two parties compare reasoning instead of two totals.
+      </p>
+      <a class="card-link" href="{{ get_url(path='@/docs/layers/tariffs.md') }}">Tariffs →</a>
+    </article>
   </div>
 </section>
 
@@ -150,7 +163,7 @@
   <ul class="stats">
     <li><strong>216</strong><span>object field-censuses across four releases</span></li>
     <li><strong>218</strong><span>spec examples, each with a recorded expectation</span></li>
-    <li><strong>690+</strong><span>tests, in both JSON number modes</span></li>
+    <li><strong>114</strong><span>wire objects, every one of them fuzzed</span></li>
     <li><strong>0</strong><span>floats in the wire models or the pricing engine</span></li>
   </ul>
   <p class="center">

@@ -407,8 +407,6 @@ pub mod v2_2_1 {
 #[cfg(feature = "v2_1_1")]
 #[cfg_attr(docsrs, doc(cfg(feature = "v2_1_1")))]
 pub mod v2_1_1 {
-    use serde_json::Value;
-
     use crate::convert::legacy::Parties;
     use crate::convert::wire::ObjectKind;
     use crate::testkit::{test_cpo, test_msp};
@@ -417,22 +415,16 @@ pub mod v2_1_1 {
     use crate::{CANONICAL_VERSION, VersionNumber};
 
     fn crossed<T: serde::de::DeserializeOwned>(kind: ObjectKind, new: &impl serde::Serialize) -> T {
-        let parties =
-            if kind == ObjectKind::Token { Parties::emsp(test_msp()) } else { Parties::cpo(test_cpo()) };
+        // A 2.1.1 Session and CDR carry the Location itself, not a reference to it.
+        let parties = match kind {
+            ObjectKind::Token => Parties::emsp(test_msp()),
+            _ => Parties::cpo(test_cpo()).at(&super::location("LOC1").expect("a valid sample")),
+        };
         let new = serde_json::to_value(new).expect("a sample serialises");
         let old = kind
             .bridge_with(&CANONICAL_VERSION, &VersionNumber::V2_1_1, new, Some(&parties))
             .unwrap_or_else(|e| panic!("the sample {kind} has a 2.1.1 form: {e}"));
-        serde_json::from_value(embed(kind, old.value)).expect("a crossed sample is a 2.1.1 object")
-    }
-
-    /// A 2.1.1 Session and CDR carry the Location itself, not a reference to it.
-    fn embed(kind: ObjectKind, mut value: Value) -> Value {
-        if matches!(kind, ObjectKind::Session | ObjectKind::Cdr) {
-            value["location"] =
-                serde_json::to_value(location("LOC1").expect("a valid sample")).unwrap_or_default();
-        }
-        value
+        serde_json::from_value(old.value).expect("a crossed sample is a 2.1.1 object")
     }
 
     macro_rules! crossed {

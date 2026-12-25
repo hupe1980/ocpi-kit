@@ -2,6 +2,9 @@
 title = "Interop notes and quirks"
 weight = 20
 description = "What real OCPI peers do that the specification does not say, and the ocpi-kit Quirks flags that accept it per peer."
+
+[extra]
+seo_title = "OCPI interoperability: what real peers do"
 +++
 
 What real OCPI peers actually do, as opposed to what the specification says they should.

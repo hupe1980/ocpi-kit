@@ -2,6 +2,9 @@
 title = "The CLI"
 weight = 30
 description = "The ocpi command-line tool: validate OCPI payloads, inspect a peer, pull a module, price and lint tariffs, check conformance, serve a mock."
+
+[extra]
+seo_title = "OCPI command-line tool"
 +++
 
 The `ocpi` binary puts the crate on a command line: check a partner's payloads, debug a handshake,
@@ -32,8 +35,8 @@ $ ocpi versions https://cpo.example.com/ocpi/versions
 ```
 
 Fetches the peer's version list and the details of the newest version this build has in common
-with it, or of `--version`, printing every endpoint, its role and its URL. This is the fastest way to find out why a
-handshake is failing.
+with it, or of `--version`, printing every endpoint, its role and its URL. Start here when a
+handshake fails.
 
 ## `pull` — crawl a Sender list endpoint
 
@@ -45,7 +48,8 @@ $ ocpi pull payment-terminals https://ptp.example.com/ocpi/versions
 
 Follows every `Link: rel="next"` header to the end and prints the objects, one JSON document per
 line, so the output pipes into `jq`. `--since` filters by `date_from`, `--limit` sets the page size,
-`--max` stops early, `--version` names the version your token is registered in, and `--from NL/TNM` sets the party sent in the `OCPI-from-*` headers.
+`--max` stops early, `--version` names the version your token is registered in, and
+`--from NL/TNM` sets the party sent in the `OCPI-from-*` headers.
 
 Modules: `locations`, `sessions`, `cdrs`, `tariffs`, `tokens`, `hub-client-info`,
 `invoice-reconciliation`, `payment-terminals` and `financial-advice-confirmations`. The last two
@@ -148,10 +152,9 @@ from the same handlers, behind one `/versions` —
 [one model, every version](@/docs/concepts/versions.md). The start-up lines print the token
 registered in each.
 
-It mounts the six object modules — Invoice Reconciliation among them — on both interfaces plus
-`credentials`. Commands, Charging
-Profiles and Payments are deliberately absent; version discovery advertises exactly what is
-mounted.
+It mounts Locations, Sessions, CDRs, Tariffs, Tokens and Invoice Reconciliation on both interfaces,
+plus `credentials`. Commands, Charging Profiles and Payments need a charge point or terminal to
+answer, so they are neither mounted nor advertised.
 
 ```console
 $ ocpi serve-mock &

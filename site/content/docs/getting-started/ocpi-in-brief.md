@@ -2,6 +2,9 @@
 title = "OCPI in brief"
 weight = 5
 description = "OCPI in brief: the roles, modules, Sender and Receiver interfaces, registration and envelope of the Open Charge Point Interface."
+
+[extra]
+seo_title = "What is OCPI? Roles, modules and versions in brief"
 +++
 
 The OCPI vocabulary the rest of this guide assumes: roles, modules, Sender and Receiver,
@@ -38,9 +41,8 @@ functional modules that carry the actual traffic. OCPI 2.3.0 adds `invoicereconc
 since *edition 2*, the text sent to CEN-CENELEC — `payments`. A **release branch** adds `Booking`.
 
 A release branch is not a separate protocol: it is core plus one module, plus the fields that
-module adds to core objects. This crate has a cargo feature for the branch, `bookings`, and which release defines
-what is [checked against pinned sources](@/docs/reference/traceability.md) rather than remembered —
-the branches do move.
+module adds to core objects. This crate has a cargo feature for it, `bookings`, and
+[checks against pinned sources](@/docs/reference/traceability.md) which release defines what.
 
 ## Sender and Receiver
 
@@ -110,8 +112,8 @@ get an HTTP error status at all. See [Transport](@/docs/layers/transport.md).
 ## Versions in the wild
 
 **2.2.1** is what most production traffic speaks. **2.3.0** is current, adding Payments, Invoice
-Reconciliation, richer parking and tax modelling; this crate follows its edition 2. **2.1.1** is legacy but still deployed, and differs enough to
-need its own model. 3.0 is an unreleased draft.
+Reconciliation, richer parking and tax modelling; this crate follows its edition 2. **2.1.1** is
+legacy but still deployed, and differs enough to need its own model. 3.0 is an unreleased draft.
 
 `ocpi-kit` implements all three, and converts between them with a report of what a translation
 cost. See [Versions and conversion](@/docs/concepts/versions.md).
