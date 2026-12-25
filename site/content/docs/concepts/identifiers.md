@@ -4,6 +4,7 @@ weight = 15
 description = "Parse eMI3/IDACS contract IDs (eMAID) and EVSE IDs in Rust: the ISO 15118 formats, the check character, whitelist keys, and refusals that name the rule and the position."
 
 [extra]
+seo_title = "Parse eMAID and EVSE ID in Rust"
 faq = [
   { q = "What is the format of an EVSE ID?", a = "ISO 15118-2: a two-letter country, a three-character operator, the letter `E`, and an outlet id of 1 to 30 letters, digits and `*`. A `*` may follow the country and the operator, each on its own: `NL*TNM*E1234`, `NLTNME1234` and `DE*AB7E1` are all valid." },
   { q = "What is the format of an eMAID contract ID?", a = "Two letters, three alphanumerics for the provider, nine for the instance, and an optional check character (ISO 15118-1 / eMI3). Separators (`-`, or `*`) stand at every section boundary or nowhere: `DE-8AA-CA2B3C4D5-L` or `DE8AACA2B3C4D5L`." },

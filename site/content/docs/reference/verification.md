@@ -283,7 +283,7 @@ JSON boundary (`exact-json`).
 * Every feature, and every pair of layer features, compiled — this is what catches a layer using a
   wire model it never declared a dependency on, invisible while that model is a default feature.
 * `cargo deny` over bans, licences, sources and advisories.
-* `xtask no-floats` across 66 files, and `xtask dead-config` over every public configuration field.
+* `xtask no-floats` over every source file, and `xtask dead-config` over every public configuration field.
 * The benchmarks compile in CI, so they cannot rot.
 
 ```console

@@ -1,0 +1,35 @@
+# ocpi-kit
+
+> A Rust crate for OCPI (Open Charge Point Interface), the EV roaming protocol between CPOs, eMSPs and hubs. Exact wire models for OCPI 2.3.0 edition 2, 2.2.1 and 2.1.1, an async client, an axum server, hub routing, a tariff engine, a conformance runner, a mock peer and a CLI, behind cargo features. MIT or Apache-2.0.
+
+Install with `cargo add ocpi-kit`; default features are `v2_3_0`, `v2_2_1` and `transport`. Application code uses the `v2_3_0` types only: the client and server translate for 2.2.1 and 2.1.1 partners and report what was lost or assumed. Every OCPI number is an exact decimal, never a float. OCPI 3.0 is unreleased and not modelled.
+
+## Start
+
+- [Install and features](https://hupe1980.github.io/ocpi-kit/docs/getting-started/install/): the feature map
+- [Your first request](https://hupe1980.github.io/ocpi-kit/docs/getting-started/first-request/): decode, register, pull, serve
+- [OCPI in brief](https://hupe1980.github.io/ocpi-kit/docs/getting-started/ocpi-in-brief/): roles, modules, Sender and Receiver
+- [The CLI](https://hupe1980.github.io/ocpi-kit/docs/getting-started/cli/): validate, price, lint, convert, conformance, serve-mock
+
+## Layers
+
+- [Client](https://hupe1980.github.io/ocpi-kit/docs/layers/client/): handshake as a typestate, typed module clients, crawling, retries
+- [Server](https://hupe1980.github.io/ocpi-kit/docs/layers/server/): one axum router for every served version
+- [Hub](https://hupe1980.github.io/ocpi-kit/docs/layers/hub/): ingress checks, relay, broadcast, open routing, GET All
+- [Tariffs](https://hupe1980.github.io/ocpi-kit/docs/layers/tariffs/): pricing, CDR verification, tariff linting
+- [Testkit](https://hupe1980.github.io/ocpi-kit/docs/layers/testkit/): samples, seeded generator, hostile documents, MockPeer
+- [Conformance](https://hupe1980.github.io/ocpi-kit/docs/layers/conformance/): check a live peer, read-only
+
+## Concepts
+
+- [Versions and conversion](https://hupe1980.github.io/ocpi-kit/docs/concepts/versions/): 2.1.1, 2.2.1 and 2.3.0, and what each crossing costs
+- [Reading a CDR](https://hupe1980.github.io/ocpi-kit/docs/concepts/reading-a-cdr/): period boundaries, signed data, identity
+- [Reconciling an invoice](https://hupe1980.github.io/ocpi-kit/docs/concepts/invoice-reconciliation/): add up the CDRs behind an invoice
+- [eMAIDs and EVSE IDs](https://hupe1980.github.io/ocpi-kit/docs/concepts/identifiers/): formats, check character, whitelist keys
+
+## Reference
+
+- [API documentation](https://docs.rs/ocpi-kit)
+- [Security](https://hupe1980.github.io/ocpi-kit/docs/reference/security/)
+- [Spec errata](https://hupe1980.github.io/ocpi-kit/docs/reference/errata/)
+- [Source](https://github.com/hupe1980/ocpi-kit)

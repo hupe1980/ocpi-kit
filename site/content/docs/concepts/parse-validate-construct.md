@@ -2,6 +2,9 @@
 title = "Parse, validate, construct"
 weight = 10
 description = "Why ocpi-kit parses OCPI JSON permissively, validates with RFC 6901 JSON Pointers, and constructs Rust objects strictly."
+
+[extra]
+seo_title = "Validate OCPI JSON in Rust"
 +++
 
 One rule governs the whole crate:

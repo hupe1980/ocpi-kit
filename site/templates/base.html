@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 
 {%- if page -%}
-  {%- set page_title = page.title -%}
+  {%- set page_title = page.extra.seo_title | default(value=page.title) -%}
   {%- set page_desc = page.description | default(value=config.description) -%}
   {%- set canonical = page.permalink -%}
   {%- set is_home = false -%}
@@ -28,13 +28,17 @@
 <link rel="canonical" href="{{ canonical }}">
 <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
 
-<meta property="og:type" content="website">
+<meta property="og:type" content="{% if page %}article{% else %}website{% endif %}">
 <meta property="og:site_name" content="ocpi-kit">
 <meta property="og:title" content="{{ page_title }}">
 <meta property="og:description" content="{{ page_desc }}">
 <meta property="og:url" content="{{ canonical }}">
 <meta property="og:locale" content="en_GB">
-<meta name="twitter:card" content="summary">
+<meta property="og:image" content="{{ get_url(path='og.png') | safe }}">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="ocpi-kit: OCPI for Rust, without the rounding errors">
+<meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="{{ page_title }}">
 <meta name="twitter:description" content="{{ page_desc }}">
 

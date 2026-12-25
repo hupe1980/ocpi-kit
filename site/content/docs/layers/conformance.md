@@ -2,11 +2,13 @@
 title = "Conformance"
 weight = 60
 description = "Check a live OCPI peer against the specification with the ocpi-kit conformance runner — read-only, from the CLI or as a Rust library."
+
+[extra]
+seo_title = "OCPI conformance test for a live peer"
 +++
 
-Every party in a roaming network has the same problem: the partner's implementation is not quite
-the specification, and finding out *where* means reading their JSON by hand. `ocpi-kit` does it
-mechanically and produces a report either side can act on.
+The conformance runner checks a live OCPI peer against the specification and reports where it
+disagrees, with the clause behind each finding, so either side can act on it.
 
 ```console
 $ export OCPI_TOKEN=…            # the CREDENTIALS_TOKEN_C of an existing registration

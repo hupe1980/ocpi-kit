@@ -2,14 +2,15 @@
 title = "Testkit"
 weight = 70
 description = "The ocpi-kit testkit: OCPI sample objects in 2.3.0, 2.2.1 and 2.1.1, a seeded generator of valid and deliberately broken documents, in-memory stores, and MockPeer, a conformant party."
+
+[extra]
+seo_title = "Test an OCPI integration: samples, generator and mock peer"
 +++
 
-The `testkit` feature is the scaffolding every OCPI integration builds and nobody wants to
-maintain: conformant sample objects in every version, hostile ones with the answer they must get,
-stores that paginate the way the specification says, and a complete party you can run.
-
-It is deliberately dependency-light — no HTTP mocking framework, no test runner — so it works from
-a unit test, an integration test, a fuzz target or a demo binary.
+The `testkit` feature has conformant sample objects in every version, hostile ones with the answer
+they must get, stores that paginate the way the specification says, and a complete party you can
+run. It pulls in no mocking framework and no test runner, so it works from a unit test, an
+integration test, a fuzz target or a demo binary.
 
 ## Sample objects
 
@@ -20,8 +21,7 @@ let location = sample::location("LOC1")?;
 let tariff = sample::tariff("T1", "0.25")?;
 ```
 
-Every one validates and round-trips through JSON, asserted by a test — a sample that quietly
-stopped conforming would make every test built on it meaningless.
+Every one validates and round-trips through JSON, and a test asserts it.
 
 `sample::start_session(response_url)` and `sample::command_result()` cover the two halves of a
 remote start.
@@ -39,7 +39,7 @@ let body = serde_json::to_string(&session)?; // what a 2.2.1 CPO pushes
 Each is the canonical sample crossed by this crate's own conversion. For 2.2.1 a test asserts the
 crossing records no loss and upgrades back to the canonical sample — so what your handler receives
 behind a 2.2.1 router is exactly `sample::session("101")`. A 2.1.1 sample names no owner, carries
-`auth_id`, and a Session or CDR embeds the sample Location.
+`auth_id`, and a Session or CDR embeds the sample Location with the EVSE and connector used.
 
 ## Many different objects: `Generator`
 
@@ -57,10 +57,9 @@ let cdr: v2_2_1::cdrs::Cdr = generator.next();
 
 Locations, Sessions, CDRs, Tariffs and Tokens, in 2.3.0, 2.2.1 and 2.1.1. It varies identifiers, owning
 parties, coordinates, statuses, energy, times and prices, and the number of EVSEs, connectors and
-charging periods. Every draw validates, survives JSON, and crosses between the versions without
-loss; the tests check that over thousands of seeds. A CDR's energy dimensions add up to its
-`total_energy`, and its periods sit inside its start and end, because `Validate` would say so if
-they did not.
+charging periods. Every draw validates, survives JSON and crosses to the other versions, without loss
+between 2.2.1 and 2.3.0; the tests check that over thousands of seeds. A CDR's energy dimensions add
+up to its `total_energy`, and its periods sit inside its start and end.
 
 The same seed draws the same objects on every platform: the state is one `u64` advanced by
 SplitMix64, with no dependency, and a test pins the sequence so a change to it is deliberate.
@@ -115,12 +114,8 @@ let peer = MockPeer::cpo(root_url).seeded();
 let app = peer.router(&[VersionNumber::V2_3_0]).build();
 ```
 
-A complete OCPI party over those stores: both interfaces of Locations, Sessions, CDRs, Tariffs and
-Tokens, plus `credentials`. It is what [`ocpi serve-mock`](@/docs/getting-started/cli.md) runs.
-
-Writing this is otherwise the first day of every OCPI project, and the same day for everybody — a
-dozen handler traits over a `HashMap`, each an opportunity to get pagination or the ownership rule
-slightly wrong and then test against your own mistake.
+A complete OCPI party over those stores: both interfaces of Locations, Sessions, CDRs, Tariffs,
+Tokens and Invoice Reconciliation, plus `credentials`. It is what [`ocpi serve-mock`](@/docs/getting-started/cli.md) runs.
 
 **Conformant, and checked rather than claimed.** The test suite runs this crate's own
 [conformance runner](@/docs/layers/conformance.md) against it and requires a clean report: real-time
@@ -139,8 +134,7 @@ assert_eq!(peer.cdrs.len(), 1);
 `test_token("c")` as the *opposite* party, so the router's ownership check behaves the way it would
 in a real deployment rather than waving everything through.
 
-It serves Locations, Sessions, CDRs, Tariffs, Tokens and Invoice Reconciliation, both interfaces
-of each. Its Invoice Reconciliation Sender lists only the records the peer issued itself: a record
+Its Invoice Reconciliation Sender lists only the records the peer issued itself: a record
 a partner pushed to it is that partner's invoice, and is never listed to another partner.
 
 ### What it is not

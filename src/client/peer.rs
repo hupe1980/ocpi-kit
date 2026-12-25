@@ -8,6 +8,7 @@ use crate::convert::{Converted, Lossy};
 use crate::transport::{CredentialsToken, Quirks, ReceiverEndpoint, RoutingScenario, SenderEndpoint};
 use crate::types::{PartyRef, Url};
 use crate::v2_3_0::credentials::{PartyRole, distinct_parties};
+use crate::v2_3_0::locations::Location;
 use crate::v2_3_0::types::Role;
 use crate::v2_3_0::versions::VersionDetails;
 use crate::{InterfaceRole, ModuleId, VersionNumber};
@@ -167,12 +168,22 @@ impl Peer {
         kind: ObjectKind,
         value: serde_json::Value,
     ) -> Result<Converted<serde_json::Value>, BridgeError> {
-        let converted = kind.bridge_with(
-            &crate::CANONICAL_VERSION,
-            &self.version,
-            value,
-            self.legacy_parties().as_ref(),
-        )?;
+        self.outbound_at(kind, value, None)
+    }
+
+    /// [`outbound`](Self::outbound), with the Location a Session or CDR names; see [`Parties::at`].
+    pub(crate) fn outbound_at(
+        &self,
+        kind: ObjectKind,
+        value: serde_json::Value,
+        location: Option<&Location>,
+    ) -> Result<Converted<serde_json::Value>, BridgeError> {
+        let parties = self.legacy_parties().map(|parties| match location {
+            Some(location) => parties.at(location),
+            None => parties,
+        });
+        let converted =
+            kind.bridge_with(&crate::CANONICAL_VERSION, &self.version, value, parties.as_ref())?;
         self.report(kind, &converted.lossy);
         Ok(converted)
     }

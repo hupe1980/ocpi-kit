@@ -2,6 +2,9 @@
 title = "Tariffs"
 weight = 50
 description = "The ocpi-kit OCPI tariff engine in Rust: auditable cost breakdowns, tax_included, step_size, CDR verification and a Tariff linter."
+
+[extra]
+seo_title = "OCPI tariff calculation and CDR verification in Rust"
 +++
 
 The `tariffs` feature prices a charging session or CDR against OCPI Tariffs, explains every figure,

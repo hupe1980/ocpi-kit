@@ -23,8 +23,17 @@
 //! | `AuthorizationInfo.token` | a placeholder owned by the eMSP | 2.1.1 does not return the token |
 //!
 //! Going down, what 2.1.1 cannot hold is dropped and reported, and two objects are rebuilt: a CDR's
-//! `cdr_location` becomes a whole `Location` with one EVSE and one connector, and a Session's three
-//! ids become a `Location` that carries nothing else. An `auth_method` or Session `status` 2.1.1
+//! `cdr_location` and a Session's three ids each become a whole `Location` with the one EVSE and
+//! connector used. Give the crossing that Location with [`Parties::at`] and the partner receives
+//! the real one. Without it, what 2.1.1 requires and the object does not record is **assumed**, and
+//! reported in the same words:
+//!
+//! | Object | Assumed without its Location |
+//! |---|---|
+//! | Session | an empty address, coordinates 0,0, EVSE status `UNKNOWN`, a connector of `IEC_62196_T2`, `SOCKET`, `AC_3_PHASE`, 1 V, 1 A |
+//! | CDR | location type and EVSE status `UNKNOWN`, 1 V, 1 A |
+//!
+//! An `auth_method` or Session `status` 2.1.1
 //! does not have is written as the nearest one it has. A `reservation_id` that is not an integer
 //! has no 2.1.1 form and is refused.
 //!
@@ -38,6 +47,7 @@ use serde_json::{Map, Value, json};
 use crate::VersionNumber;
 use crate::types::PartyRef;
 use crate::v2_3_0::credentials::PartyRole;
+use crate::v2_3_0::locations::Location;
 use crate::v2_3_0::types::Role;
 
 use super::wire::{BridgeError, ObjectKind};
@@ -50,6 +60,12 @@ pub const ASSUMED_COMMAND_TIMEOUT: u32 = 30;
 
 /// The `time_zone` written into a 2.1.1 `Location` that has none.
 pub const ASSUMED_TIME_ZONE: &str = "UTC";
+
+/// The `voltage` and `amperage` written for a connector whose rating is not known.
+///
+/// OCPI 2.1.1 requires both. A partner that validates refuses zero, and no real connector has a
+/// rating of one, so nobody takes it for a measurement.
+pub const ASSUMED_RATING: u32 = 1;
 
 type Object = Map<String, Value>;
 type Crossed = Result<Converted<Value>, BridgeError>;
@@ -75,19 +91,21 @@ pub struct Parties {
     us: PartyRef,
     we_are_cpo: bool,
     peer: Option<PartyRef>,
+    /// The Location in its canonical form; see [`Parties::at`].
+    location: Option<Value>,
 }
 
 impl Parties {
     /// A connection on which this party is the CPO.
     #[must_use]
     pub const fn cpo(us: PartyRef) -> Self {
-        Self { us, we_are_cpo: true, peer: None }
+        Self { us, we_are_cpo: true, peer: None, location: None }
     }
 
     /// A connection on which this party is the eMSP.
     #[must_use]
     pub const fn emsp(us: PartyRef) -> Self {
-        Self { us, we_are_cpo: false, peer: None }
+        Self { us, we_are_cpo: false, peer: None, location: None }
     }
 
     /// A connection on which this party holds `role`, or `None` for a role 2.1.1 does not know.
@@ -106,6 +124,27 @@ impl Parties {
     #[must_use]
     pub fn with_peer(mut self, peer: PartyRef) -> Self {
         self.peer = Some(peer);
+        self
+    }
+
+    /// Gives the crossing the Location a Session or CDR names.
+    ///
+    /// > *The location where this session took place, including only the relevant EVSE and
+    /// > connector*
+    ///
+    /// OCPI 2.1.1 embeds the Location where later versions write its id. With it, a Session
+    /// carries the real one, cut down to the EVSE and connector used, and a CDR the location type
+    /// and the connector's rating, which a CDR does not record. An object that names another
+    /// Location crosses as if none had been given.
+    ///
+    /// The client does this in
+    /// [`put_session_at`](crate::client::SessionsReceiver::put_session_at) and
+    /// [`post_at`](crate::client::CdrsClient::post_at).
+    ///
+    /// Spec: 2.1.1 §mod_sessions_session_object
+    #[must_use]
+    pub fn at(mut self, location: &Location) -> Self {
+        self.location = serde_json::to_value(location).ok();
         self
     }
 
@@ -200,6 +239,14 @@ fn text(value: Option<&Value>) -> Option<&str> {
     value.and_then(Value::as_str)
 }
 
+/// The members of a JSON object literal.
+fn fields(literal: Value) -> Object {
+    match literal {
+        Value::Object(object) => object,
+        _ => Object::new(),
+    }
+}
+
 fn set_owner(object: &mut Object, owner: &PartyRef) {
     object.insert("country_code".to_owned(), json!(owner.country_code.as_str()));
     object.insert("party_id".to_owned(), json!(owner.party_id.as_str()));
@@ -262,8 +309,8 @@ pub(crate) fn down(kind: ObjectKind, value: Value, parties: &Parties) -> Crossed
         ObjectKind::Location => location_down(c, &mut object, ""),
         ObjectKind::Evse => evse_down(c, &mut object, ""),
         ObjectKind::Connector => connector_down(c, &mut object, ""),
-        ObjectKind::Session => session_down(c, &mut object),
-        ObjectKind::Cdr => cdr_down(c, &mut object),
+        ObjectKind::Session => session_down(c, &mut object)?,
+        ObjectKind::Cdr => cdr_down(c, &mut object)?,
         ObjectKind::Tariff => tariff_down(c, &mut object, ""),
         ObjectKind::Token => token_down(c, &mut object, ""),
         ObjectKind::AuthorizationInfo => {
@@ -591,7 +638,59 @@ fn auth_method_down(c: &mut Crossing<'_>, object: &mut Object) {
     }
 }
 
-fn session_down(c: &mut Crossing<'_>, object: &mut Object) {
+/// The Location given with [`Parties::at`] in its 2.1.1 shape, with only the EVSE and connector used.
+///
+/// `None` when no Location was given, or another one than the object names. `evses` or `connectors`
+/// is empty when the Location no longer has the one used: a CDR is sent days after the fact.
+fn place(
+    c: &mut Crossing<'_>,
+    location: &Value,
+    evse: &Value,
+    connector: &Value,
+) -> Result<Option<Object>, BridgeError> {
+    // OCPI 2.3.0 identifiers are case-insensitive.
+    fn is(object: &Value, key: &str, id: &Value) -> bool {
+        text(object.get(key)).zip(id.as_str()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    }
+    fn only(object: &Value, field: &str, key: &str, id: &Value) -> Value {
+        let all = object.get(field).and_then(Value::as_array);
+        all.into_iter().flatten().find(|one| is(one, key, id)).map_or_else(|| json!([]), |one| json!([one]))
+    }
+
+    let Some(given) = c.parties.location.as_ref().filter(|given| is(given, "id", location)) else {
+        return Ok(None);
+    };
+    let mut evses = only(given, "evses", "uid", evse);
+    if let Some(used) = evses.get_mut(0) {
+        used["connectors"] = only(used, "connectors", "id", connector);
+    }
+    let mut used: Object = given
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(field, _)| *field != "evses")
+        .map(|(field, value)| (field.clone(), value.clone()))
+        .collect();
+    used.insert("evses".to_owned(), evses);
+    let Converted { value, lossy } = ObjectKind::Location.downgrade(Value::Object(used))?;
+    c.lossy.absorb("/location", lossy);
+    let Value::Object(mut used) = value else { return Ok(None) };
+    location_down(c, &mut used, "/location");
+    Ok(Some(used))
+}
+
+/// The first object of an array field, taken out of it.
+fn take_first(object: &mut Object, field: &str) -> Option<Object> {
+    match object.remove(field) {
+        Some(Value::Array(all)) => all.into_iter().find_map(|one| match one {
+            Value::Object(one) => Some(one),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
+fn session_down(c: &mut Crossing<'_>, object: &mut Object) -> Result<(), BridgeError> {
     c.drop_owner(object, "", c.parties.cpo_party());
     auth_method_down(c, object);
     if text(object.get("status")) == Some("RESERVATION") {
@@ -604,22 +703,43 @@ fn session_down(c: &mut Crossing<'_>, object: &mut Object) {
     c.drop_field(object, "", "authorization_reference");
     excl_vat(c, object, "total_cost");
     let updated = object.get("last_updated").cloned().unwrap_or(Value::Null);
-    let [location, evse, _connector] =
+    let [location_id, evse_uid, connector_id] =
         ["location_id", "evse_uid", "connector_id"].map(|f| object.remove(f).unwrap_or(Value::Null));
-    c.lost(
-        "/connector_id",
-        "an OCPI 2.1.1 Session embeds a Location: only its id and the EVSE uid are known here",
-    );
-    object.insert(
-        "location".to_owned(),
-        json!({
-            "id": location, "type": "UNKNOWN", "address": "", "city": "", "postal_code": "", "country": "",
-            "coordinates": { "latitude": "0.000000", "longitude": "0.000000" },
-            "evses": [{ "uid": evse, "status": "UNKNOWN", "connectors": [], "last_updated": updated }],
-            "last_updated": updated,
-        }),
-    );
-    c.lost("/location_id", "assumed an empty address and coordinates 0,0 for the embedded Location");
+
+    let mut location = if let Some(given) = place(c, &location_id, &evse_uid, &connector_id)? {
+        given
+    } else {
+        c.lost(
+            "/location_id",
+            "assumed an empty address and coordinates 0,0: a Session names its Location only",
+        );
+        fields(json!({
+            "type": "UNKNOWN", "address": "", "city": "", "postal_code": "", "country": "",
+            "coordinates": { "latitude": "0.000000", "longitude": "0.000000" }, "last_updated": updated,
+        }))
+    };
+    let mut evse = take_first(&mut location, "evses").unwrap_or_else(|| {
+        c.lost("/evse_uid", "assumed status UNKNOWN: a Session names its EVSE only");
+        fields(json!({ "status": "UNKNOWN", "last_updated": updated }))
+    });
+    let mut connector = take_first(&mut evse, "connectors").unwrap_or_else(|| {
+        // OCPI 2.1.1 has no "unknown" for these and closes the enums, so a legal value is written.
+        c.lost(
+            "/connector_id",
+            "assumed IEC_62196_T2, SOCKET, AC_3_PHASE, 1 V and 1 A: a Session names its connector only",
+        );
+        fields(json!({
+            "standard": "IEC_62196_T2", "format": "SOCKET", "power_type": "AC_3_PHASE",
+            "voltage": ASSUMED_RATING, "amperage": ASSUMED_RATING, "last_updated": updated,
+        }))
+    });
+    connector.insert("id".to_owned(), connector_id);
+    evse.insert("uid".to_owned(), evse_uid);
+    evse.insert("connectors".to_owned(), json!([connector]));
+    location.insert("id".to_owned(), location_id);
+    location.insert("evses".to_owned(), json!([evse]));
+    object.insert("location".to_owned(), Value::Object(location));
+    Ok(())
 }
 
 fn cdr_up(c: &mut Crossing<'_>, object: &mut Object) -> Result<(), BridgeError> {
@@ -663,7 +783,7 @@ fn cdr_up(c: &mut Crossing<'_>, object: &mut Object) -> Result<(), BridgeError> 
     Ok(())
 }
 
-fn cdr_down(c: &mut Crossing<'_>, object: &mut Object) {
+fn cdr_down(c: &mut Crossing<'_>, object: &mut Object) -> Result<(), BridgeError> {
     c.drop_owner(object, "", c.parties.cpo_party());
     auth_method_down(c, object);
     rename(object, "end_date_time", "stop_date_time");
@@ -695,31 +815,53 @@ fn cdr_down(c: &mut Crossing<'_>, object: &mut Object) {
     if let Some(Value::Object(mut at)) = object.remove("cdr_location") {
         c.drop_field(&mut at, "/cdr_location", "state");
         let mut take = |field: &str| at.remove(field).unwrap_or(Value::Null);
-        let connector = json!({
-            "id": take("connector_id"),
+        let [evse_uid, connector_id] = ["evse_uid", "connector_id"].map(&mut take);
+        let mut connector = fields(json!({
+            "id": connector_id,
             "standard": take("connector_standard"),
             "format": take("connector_format"),
             "power_type": take("connector_power_type"),
-            "voltage": 0, "amperage": 0, "last_updated": updated,
-        });
+            "last_updated": updated,
+        }));
+        // The CDR is the record: the Location only adds what a CDR has no field for.
+        let location_id = at.get("id").cloned().unwrap_or(Value::Null);
+        let mut given = place(c, &location_id, &evse_uid, &connector_id)?;
+        let kind = given.as_mut().and_then(|location| location.remove("type"));
+        let rated = given
+            .as_mut()
+            .and_then(|location| take_first(location, "evses"))
+            .and_then(|mut evse| take_first(&mut evse, "connectors"));
+        let mut assumed = vec!["EVSE status UNKNOWN"];
+        if kind.is_none() {
+            assumed.push("type UNKNOWN");
+        }
+        if rated.is_none() {
+            assumed.push("1 V and 1 A");
+        }
+        for field in ["voltage", "amperage"] {
+            let value = rated.as_ref().and_then(|rated| rated.get(field)).cloned();
+            connector.insert(field.to_owned(), value.unwrap_or_else(|| json!(ASSUMED_RATING)));
+        }
         let mut evse = json!({
-            "uid": take("evse_uid"), "status": "UNKNOWN", "connectors": [connector], "last_updated": updated,
+            "uid": evse_uid, "status": "UNKNOWN", "connectors": [connector], "last_updated": updated,
         });
         if let Some(evse_id) = at.remove("evse_id") {
             evse["evse_id"] = evse_id;
         }
-        at.insert("type".to_owned(), json!("UNKNOWN"));
+        at.insert("type".to_owned(), kind.unwrap_or_else(|| json!("UNKNOWN")));
         if text(at.get("postal_code")).is_none() {
             at.insert("postal_code".to_owned(), json!(""));
+            assumed.push("an empty postal code");
         }
         at.insert("evses".to_owned(), json!([evse]));
         at.insert("last_updated".to_owned(), updated);
         object.insert("location".to_owned(), Value::Object(at));
         c.lost(
             "/cdr_location",
-            "written as a Location; assumed status UNKNOWN and voltage and amperage 0, which a CDR does not record",
+            format!("written as a Location; assumed {}, which the CDR does not record", assumed.join(", ")),
         );
     }
+    Ok(())
 }
 
 // -------------------------------------------------------------------------------------------
@@ -1068,6 +1210,126 @@ mod tests {
         assert_eq!(down.value["auth_id"], "DE8ACC12E46L89");
         assert_eq!(down.value["total_cost"], 4.00);
         assert_eq!(down.value["location"]["evses"][0]["connectors"][0]["standard"], "IEC_62196_T2");
+    }
+
+    /// The sample Session, as the 2.2.1 document `down` takes.
+    fn session() -> Value {
+        json!({
+            "country_code": "NL", "party_id": "TNM", "id": "S1", "start_date_time": "2024-01-15T10:00:00Z",
+            "kwh": 12, "cdr_token": {"country_code": "DE", "party_id": "EMS", "uid": "C1", "type": "RFID",
+                "contract_id": "C1"},
+            "auth_method": "WHITELIST", "location_id": "LOC1", "evse_uid": "E2", "connector_id": "2",
+            "currency": "EUR", "status": "ACTIVE", "last_updated": "2024-01-15T10:00:00Z",
+        })
+    }
+
+    /// A Location that is not published, with two EVSEs of two connectors each.
+    fn location() -> Location {
+        let connector = |id: &str, volts: u32| {
+            json!({"id": id, "standard": "IEC_62196_T2_COMBO", "format": "CABLE", "power_type": "DC",
+                "max_voltage": volts, "max_amperage": 300, "last_updated": "2024-01-01T00:00:00Z"})
+        };
+        let evse = |uid: &str| {
+            json!({"uid": uid, "status": "CHARGING", "last_updated": "2024-01-01T00:00:00Z",
+                "connectors": [connector("1", 400), connector("2", 920)]})
+        };
+        serde_json::from_value(json!({
+            "country_code": "NL", "party_id": "TNM", "id": "LOC1", "publish": false,
+            "publish_allowed_to": [{"uid": "SECRET-CARD", "type": "RFID"}],
+            "address": "Stationsplein 1", "city": "Utrecht", "postal_code": "3511ED", "country": "NLD",
+            "coordinates": {"latitude": "52.089444", "longitude": "5.110278"}, "parking_type": "ON_STREET",
+            "evses": [evse("E1"), evse("E2")], "time_zone": "Europe/Amsterdam",
+            "last_updated": "2024-01-01T00:00:00Z",
+        }))
+        .unwrap()
+    }
+
+    fn assumed(lossy: &Lossy) -> Vec<&str> {
+        lossy.iter().filter(|l| l.reason.contains("assumed")).map(|l| l.pointer.as_str()).collect()
+    }
+
+    #[test]
+    fn a_session_without_its_location_says_what_it_assumed() {
+        let down = down(ObjectKind::Session, session(), &as_cpo()).unwrap();
+        let at = &down.value["location"];
+        assert_eq!((&at["id"], &at["evses"][0]["uid"]), (&json!("LOC1"), &json!("E2")));
+        assert_eq!(at["evses"][0]["connectors"].as_array().unwrap().len(), 1);
+        assert_eq!(at["evses"][0]["connectors"][0]["id"], "2");
+        assert_eq!(assumed(&down.lossy), ["/location_id", "/evse_uid", "/connector_id"]);
+    }
+
+    #[test]
+    fn a_session_carries_the_given_location_cut_down_to_what_was_used() {
+        let down = down(ObjectKind::Session, session(), &as_cpo().at(&location())).unwrap();
+        let at = &down.value["location"];
+        assert_eq!((&at["address"], &at["type"]), (&json!("Stationsplein 1"), &json!("ON_STREET")));
+        assert_eq!(at["evses"].as_array().unwrap().len(), 1);
+        assert_eq!((&at["evses"][0]["uid"], &at["evses"][0]["status"]), (&json!("E2"), &json!("CHARGING")));
+        let connectors = at["evses"][0]["connectors"].as_array().unwrap();
+        assert_eq!(connectors.len(), 1);
+        assert_eq!((&connectors[0]["id"], &connectors[0]["voltage"]), (&json!("2"), &json!(920)));
+        assert!(assumed(&down.lossy).is_empty(), "{:?}", down.lossy);
+        // The token list of an unpublished Location stays here, and so does the other EVSE.
+        let text = format!("{} {:?}", down.value, down.lossy);
+        assert!(!text.contains("SECRET-CARD") && !text.contains("E1"), "{text}");
+    }
+
+    #[test]
+    fn another_location_than_the_one_named_is_not_used() {
+        let mut other = location();
+        other.id = "LOC2".parse().unwrap();
+        for (kind, document) in [(ObjectKind::Session, session()), (ObjectKind::Cdr, cdr())] {
+            let without = down(kind, document.clone(), &as_cpo()).unwrap();
+            let with = down(kind, document, &as_cpo().at(&other)).unwrap();
+            assert_eq!((with.value, with.lossy), (without.value, without.lossy));
+        }
+    }
+
+    #[test]
+    fn a_connector_or_evse_the_location_no_longer_has_is_assumed() {
+        let mut moved = location();
+        moved.evses[1].connectors.pop();
+        let gone = down(ObjectKind::Session, session(), &as_cpo().at(&moved)).unwrap();
+        assert_eq!(assumed(&gone.lossy), ["/connector_id"]);
+        assert_eq!(gone.value["location"]["evses"][0]["connectors"][0]["id"], "2");
+
+        moved.evses.pop();
+        let gone = down(ObjectKind::Session, session(), &as_cpo().at(&moved)).unwrap();
+        assert_eq!(assumed(&gone.lossy), ["/evse_uid", "/connector_id"]);
+        assert_eq!(gone.value["location"]["address"], "Stationsplein 1");
+        assert_eq!(gone.value["location"]["evses"][0]["uid"], "E2");
+    }
+
+    fn cdr() -> Value {
+        json!({
+            "country_code": "NL", "party_id": "TNM", "id": "C1", "start_date_time": "2024-01-15T10:00:00Z",
+            "end_date_time": "2024-01-15T11:00:00Z", "cdr_token": session()["cdr_token"],
+            "auth_method": "WHITELIST", "cdr_location": {"id": "LOC1", "address": "As billed", "city": "Utrecht",
+                "country": "NLD", "coordinates": {"latitude": "52.0", "longitude": "5.0"}, "evse_uid": "E2",
+                "evse_id": "NL*TNM*E2", "connector_id": "2", "connector_standard": "CHADEMO",
+                "connector_format": "CABLE", "connector_power_type": "DC"},
+            "currency": "EUR", "charging_periods": [], "total_cost": {"excl_vat": 4}, "total_energy": 12,
+            "total_time": 1, "last_updated": "2024-01-15T11:00:00Z",
+        })
+    }
+
+    #[test]
+    fn a_cdr_takes_from_the_location_only_what_it_does_not_record() {
+        let with = down(ObjectKind::Cdr, cdr(), &as_cpo().at(&location())).unwrap();
+        let at = &with.value["location"];
+        assert_eq!((&at["type"], &at["address"]), (&json!("ON_STREET"), &json!("As billed")));
+        let connector = &at["evses"][0]["connectors"][0];
+        assert_eq!((&connector["voltage"], &connector["amperage"]), (&json!(920), &json!(300)));
+        assert_eq!(connector["standard"], "CHADEMO", "the CDR is the record");
+
+        let reason = |lossy: &Lossy| {
+            lossy.iter().find(|l| l.pointer == "/cdr_location").map(|l| l.reason.clone()).unwrap()
+        };
+        assert!(!reason(&with.lossy).contains("1 V"), "{}", reason(&with.lossy));
+        let without = down(ObjectKind::Cdr, cdr(), &as_cpo()).unwrap();
+        for value in ["type UNKNOWN", "1 V and 1 A", "empty postal code"] {
+            assert!(reason(&without.lossy).contains(value), "{}", reason(&without.lossy));
+        }
     }
 
     #[test]

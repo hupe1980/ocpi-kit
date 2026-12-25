@@ -2,6 +2,9 @@
 title = "Transport"
 weight = 10
 description = "The ocpi-kit transport layer: OCPI envelope, status codes, headers, credentials tokens, pagination, routing and PATCH, with no HTTP stack."
+
+[extra]
+seo_title = "OCPI envelope, status codes and headers in Rust"
 +++
 
 Everything between the JSON and the HTTP: the envelope, status codes, headers, credentials tokens,

@@ -4,6 +4,7 @@ weight = 65
 description = "OCPI 2.3.0 Invoice Reconciliation in Rust: exchange records, add up their CDRs with credits and duplicates handled, and compare with an EN 16931 invoice."
 
 [extra]
+seo_title = "OCPI invoice reconciliation in Rust"
 faq = [
   { q = "What is an OCPI Invoice Reconciliation Record?", a = "A 2.3.0 object in which the party issuing an invoice lists the CDRs that invoice covers, so the recipient can add them up and compare. The invoice itself is sent outside OCPI." },
   { q = "How are Credit CDRs counted when reconciling an invoice?", a = "As written. A Credit CDR already carries negative amounts in `total_cost`, so it reduces the total by itself. A credit with a positive `total_cost` is a defect `validate()` reports." },

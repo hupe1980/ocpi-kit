@@ -2,6 +2,9 @@
 title = "Install and features"
 weight = 10
 description = "Add the ocpi-kit Rust crate with cargo add and choose the cargo features your OCPI role needs: wire models, client, server, hub, tariffs."
+
+[extra]
+seo_title = "Install the OCPI crate for Rust"
 +++
 
 How to add `ocpi-kit` to a Rust project, and which cargo features to turn on for your OCPI role.
@@ -28,10 +31,10 @@ envelope OCPI messages without pulling in an HTTP stack.
 | `hub` | `client`, `server` | routing table, forwarder, aggregation, version bridging |
 | `convert` | `v2_2_1`, `v2_3_0` | `Upgrade`/`Downgrade` with loss accounting, and the JSON-level bridge |
 | `tariffs` | `v2_3_0`, `tzdb`, `tz-rs` | the pricing engine, the Tariff linter and the CDR verifier |
-| `testkit` | `transport`, `v2_3_0` | validated samples, in-memory stores and `MockPeer` |
+| `testkit` | `transport`, `v2_3_0`, `convert` | validated samples, a seeded generator, in-memory stores and `MockPeer` |
 | `schema` | `schemars` | `JsonSchema` for every wire type |
 | `exact-json` | `serde_json/arbitrary_precision` | exact JSON numbers, no float at the boundary — build-wide, so opt-in; see [Numbers](@/docs/concepts/numbers.md) |
-| `full` | all of the above | everything except the CLI |
+| `full` | all of the above but `exact-json` | everything except `exact-json` and the CLI |
 | `cli` | `full`, `clap` | the `ocpi` binary |
 
 The [conformance runner](@/docs/layers/conformance.md) comes with `client`; it needs no feature of its

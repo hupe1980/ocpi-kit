@@ -21,7 +21,8 @@ use crate::transport::{
     OcpiError, OcpiRequest, Page, PageQuery, Patch, ReceiverEndpoint, RequestIds, RoutingHeaders,
     SenderEndpoint,
 };
-use crate::types::{PartyRef, Url, Validate};
+use crate::types::{CiString, PartyRef, Url, Validate, Validator, ViolationCode};
+use crate::v2_3_0::locations::Location;
 use crate::v2_3_0::tokens::TokenType;
 use crate::{InterfaceRole, ModuleId};
 
@@ -243,8 +244,18 @@ impl<'a> ModuleClient<'a> {
         body: &T,
         kind: ObjectKind,
     ) -> Result<(), OcpiError> {
+        self.put_at(url, body, kind, None).await
+    }
+
+    async fn put_at<T: Serialize + Validate>(
+        &self,
+        url: Url,
+        body: &T,
+        kind: ObjectKind,
+        location: Option<&Location>,
+    ) -> Result<(), OcpiError> {
         check_outgoing(body, self.transport.config())?;
-        let Some(value) = self.for_peer(body, kind)? else { return self.put(url, body).await };
+        let Some(value) = self.for_peer(body, kind, location)? else { return self.put(url, body).await };
         let request = self.request(Method::PUT, url).with_body(&value)?;
         self.expect_success(request).await
     }
@@ -270,7 +281,7 @@ impl<'a> ModuleClient<'a> {
         let Some(theirs) = self.foreign_version().cloned() else {
             return self.post(url, body).await;
         };
-        let request = match request_kind.and_then(|k| self.for_peer(body, k).transpose()) {
+        let request = match request_kind.and_then(|k| self.for_peer(body, k, None).transpose()) {
             Some(value) => self.request(Method::POST, url).with_body(&value?)?,
             None => self.request(Method::POST, url).with_body(body)?,
         };
@@ -320,17 +331,20 @@ impl<'a> ModuleClient<'a> {
     }
 
     /// Serialises `body` in the peer's version, or `None` when nothing has to change.
+    ///
+    /// `location` is the one a Session or CDR names, for a 2.1.1 peer.
     fn for_peer<T: Serialize>(
         &self,
         body: &T,
         kind: ObjectKind,
+        location: Option<&Location>,
     ) -> Result<Option<serde_json::Value>, OcpiError> {
         if self.foreign_version().is_none_or(|theirs| !kind.differs(&crate::CANONICAL_VERSION, theirs)) {
             return Ok(None);
         }
         let value = serde_json::to_value(body)
             .map_err(|e| OcpiError::Decode { path: "/".to_owned(), message: e.to_string() })?;
-        Ok(Some(self.peer.outbound(kind, value).map_err(|e| bridge_error(e, kind))?.value))
+        Ok(Some(self.peer.outbound_at(kind, value, location).map_err(|e| bridge_error(e, kind))?.value))
     }
 
     async fn expect_success(&self, request: OcpiRequest) -> Result<(), OcpiError> {
@@ -650,9 +664,37 @@ impl<'a> CdrsClient<'a> {
     ///
     /// Propagates validation, transport and OCPI-level errors.
     pub async fn post(&self, cdr: &crate::v2_3_0::cdrs::Cdr) -> Result<Option<Url>, OcpiError> {
+        self.send(cdr, None).await
+    }
+
+    /// [`post`](Self::post), with the Location the CDR names.
+    ///
+    /// An OCPI 2.1.1 CDR embeds a Location, whose connector has a voltage and an amperage. A CDR
+    /// records neither: given `location`, a 2.1.1 partner receives the real rating and location
+    /// type; `post` has to write placeholders. Everything the CDR does record is sent as recorded. A
+    /// partner on a later version receives the same body from both.
+    ///
+    /// # Errors
+    ///
+    /// As [`post`](Self::post), and [`OcpiError::Invalid`] before anything is sent when `location`
+    /// is not the one the CDR names.
+    pub async fn post_at(
+        &self,
+        cdr: &crate::v2_3_0::cdrs::Cdr,
+        location: &Location,
+    ) -> Result<Option<Url>, OcpiError> {
+        check_place(&["cdr_location", "id"], &cdr.cdr_location.id, location)?;
+        self.send(cdr, Some(location)).await
+    }
+
+    async fn send(
+        &self,
+        cdr: &crate::v2_3_0::cdrs::Cdr,
+        location: Option<&Location>,
+    ) -> Result<Option<Url>, OcpiError> {
         let endpoint = self.0.receiver_endpoint().ok_or_else(|| self.0.missing(InterfaceRole::Receiver))?;
         check_outgoing(cdr, self.0.transport.config())?;
-        let request = match self.0.for_peer(cdr, ObjectKind::Cdr)? {
+        let request = match self.0.for_peer(cdr, ObjectKind::Cdr, location)? {
             Some(value) => self.0.request(Method::POST, endpoint.base().clone()).with_body(&value)?,
             None => self.0.request(Method::POST, endpoint.base().clone()).with_body(cdr)?,
         };
@@ -731,7 +773,7 @@ impl<'a> CommandsClient<'a> {
         response_url: &Url,
         result: &crate::v2_3_0::commands::CommandResult,
     ) -> Result<(), OcpiError> {
-        match self.0.for_peer(result, ObjectKind::CommandResult)? {
+        match self.0.for_peer(result, ObjectKind::CommandResult, None)? {
             Some(legacy) => {
                 check_outgoing(result, self.0.transport.config())?;
                 let request = self.0.request(Method::POST, response_url.clone()).with_body(&legacy)?;
@@ -830,6 +872,29 @@ impl<'a> SessionsReceiver<'a> {
     ) -> Result<(), OcpiError> {
         let endpoint = self.0.receiver_endpoint().ok_or_else(|| self.0.missing(InterfaceRole::Receiver))?;
         self.0.put_bridged(endpoint.object(owner, session.id.as_str()), session, ObjectKind::Session).await
+    }
+
+    /// [`put_session`](Self::put_session), with the Location the session takes place at.
+    ///
+    /// An OCPI 2.1.1 Session embeds its Location, with only the EVSE and connector used. Given
+    /// `location`, a 2.1.1 partner receives the real one; `put_session` has to assume an address
+    /// and a connector. A partner on a later version receives the same body from both, so call
+    /// this one whenever you have the Location at hand.
+    ///
+    /// # Errors
+    ///
+    /// As [`put_session`](Self::put_session), and [`OcpiError::Invalid`] before anything is sent
+    /// when `location` is not the one the session names.
+    pub async fn put_session_at(
+        &self,
+        owner: &PartyRef,
+        session: &crate::v2_3_0::sessions::Session,
+        location: &Location,
+    ) -> Result<(), OcpiError> {
+        let endpoint = self.0.receiver_endpoint().ok_or_else(|| self.0.missing(InterfaceRole::Receiver))?;
+        check_place(&["location_id"], &session.location_id, location)?;
+        let url = endpoint.object(owner, session.id.as_str());
+        self.0.put_at(url, session, ObjectKind::Session, Some(location)).await
     }
 
     /// `PATCH {sessions}/{country_code}/{party_id}/{session_id}`.
@@ -1626,6 +1691,23 @@ impl<'a> PeerSession<'a> {
     pub fn payments(&self) -> PaymentsClient<'a> {
         PaymentsClient::new(self.module(ModuleId::Payments))
     }
+}
+
+/// Refuses a Location other than the one an object names at `path`, whatever version the peer
+/// speaks: the mistake should not wait for the first 2.1.1 partner to show.
+fn check_place(path: &[&str], named: &CiString<36>, location: &Location) -> Result<(), OcpiError> {
+    if *named == location.id {
+        return Ok(());
+    }
+    let mut v = Validator::new();
+    for segment in path {
+        v.enter(segment);
+    }
+    v.report(
+        ViolationCode::Inconsistent,
+        format!("names {named}, and the Location given is {}", location.id),
+    );
+    Err(OcpiError::Invalid(v.finish()))
 }
 
 /// Turns a translation failure into the OCPI error a caller can act on.

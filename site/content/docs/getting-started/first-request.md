@@ -2,6 +2,9 @@
 title = "Your first request"
 weight = 20
 description = "Decode and validate an OCPI document, register with a peer and pull Locations, and serve an OCPI API with ocpi-kit in Rust."
+
+[extra]
+seo_title = "Your first OCPI request in Rust"
 +++
 
 Three first steps with `ocpi-kit`: decode and validate an OCPI document, register with a peer and
@@ -71,8 +74,8 @@ call a module endpoint before discovery, or keep using `CREDENTIALS_TOKEN_A` aft
 See [Client](@/docs/layers/client.md).
 
 `select_best` negotiates the newest version you both speak — often OCPI 2.2.1, which is still most
-of the market, sometimes 2.1.1. Nothing after that line changes: `location` above is a `v2_3_0::locations::Location`
-either way, because the client translates at the wire. See
+of the market, sometimes 2.1.1. Nothing after that line changes: `location` above is a
+`v2_3_0::locations::Location` either way, because the client translates at the wire. See
 [Versions and conversion](@/docs/concepts/versions.md).
 
 ## Serve an OCPI API

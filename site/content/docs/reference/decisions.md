@@ -95,7 +95,9 @@ on its own is translated, and any other refuses the whole patch rather than appl
 
 **OCPI 2.1.1 crosses at the edge, given the connection's parties.** Its objects name no owner, so
 the crossing is told who is the CPO and who is the eMSP and derives the rest. A value it has to
-assume is reported as assumed; a value with no honest form in the other version is refused. A hub
+assume is reported as assumed; a value with no honest form in the other version is refused. The
+Location a 2.1.1 Session or CDR embeds comes from the caller, `put_session_at`, because the object
+only names it; the router does not call your Locations handler on its own to find it. A hub
 does not carry 2.1.1: one connection does not fix the roles of the parties it forwards between.
 
 ## Tariffs and tax

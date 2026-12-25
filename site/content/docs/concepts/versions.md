@@ -2,10 +2,15 @@
 title = "Versions and conversion"
 weight = 50
 description = "How ocpi-kit serves and calls OCPI 2.3.0, 2.2.1 and 2.1.1 partners from one canonical Rust model, and reports what each translation lost or assumed."
-+++
 
-How `ocpi-kit` models OCPI 2.3.0, 2.2.1 and 2.1.1, translates between them, and reports what each
-translation loses.
+[extra]
+seo_title = "Convert between OCPI 2.1.1, 2.2.1 and 2.3.0 in Rust"
+faq = [
+  { q = "What is the difference between OCPI 2.2.1 and 2.3.0?", a = "The biggest one is money: 2.3.0 replaces `Price` `{excl_vat, incl_vat}` with `{before_taxes, taxes[]}` and makes `Tariff.tax_included` required. It also replaces the HUB role with `hub_party_id`, adds richer parking data and, in edition 2, Payments and Invoice Reconciliation." },
+  { q = "What is the difference between OCPI 2.1.1 and 2.2.1?", a = "2.1.1 objects carry no `country_code` and `party_id`, its credentials name one party and no role, and it has no message routing, so no hubs. Costs are bare numbers excluding VAT, and Sessions and CDRs embed a whole Location instead of naming it." },
+  { q = "Which Location does an OCPI 2.1.1 Session contain?", a = "The one the session took place at, with only the EVSE and connector used. `put_session_at(&owner, &session, &location)` builds that from your Location; `put_session` writes reported placeholders." },
+]
++++
 
 ## Three wire models, one canonical one
 
@@ -129,7 +134,7 @@ by field instead, with `ObjectKind::patch(&from, &to, patch)`:
 
 What the crossing has to **assume** is in the loss account, with a reason that starts with
 `assumed`: a time zone of `UTC` for a Location that names none, a command timeout of 30 seconds, a
-token uid taken from the `auth_id`. What has no honest form in the other version is **refused**,
+token uid taken from the `auth_id`, a connector for a Session that only has its id. What has no honest form in the other version is **refused**,
 naming the field. A value 2.1.1 does not define — a newer connector standard — is kept and
 reported.
 
@@ -145,6 +150,27 @@ let converted = ObjectKind::Location
 
 You rarely call that yourself. The [server](@/docs/layers/server.md) and the
 [client](@/docs/layers/client.md) do, and hand the account to your handler as `context.lossy`.
+
+### Sessions and CDRs embed a Location
+
+From 2.2 a Session names its Location by id. In 2.1.1 it carries *"the location where this session
+took place, including only the relevant EVSE and connector"*, and so does a CDR. Pass the Location
+when you push, and a 2.1.1 partner receives the real one:
+
+```rust
+emsp.sessions_receiver().put_session_at(&me, &session, &location).await?;
+emsp.cdrs().post_at(&cdr, &location).await?;
+```
+
+* Only the EVSE and connector used are sent, and never the token list of an unpublished Location.
+* A CDR keeps everything it records. The Location adds the type, voltage and amperage it does not.
+* A partner on 2.2.1 or 2.3.0 receives the same body as from `put_session` and `post`.
+* A Location with another id is refused before anything is sent, whatever version the partner speaks.
+
+Without the Location the object is still valid 2.1.1, with placeholders the account reports. A
+Session gets an empty address, coordinates 0,0 and a Type 2 socket of 1 V and 1 A; a CDR gets
+location type `UNKNOWN`, 1 V and 1 A. The same goes for Sessions and CDRs a 2.1.1 partner pulls from
+your server. Calling the conversion yourself? `Parties::cpo(me).with_peer(their_party).at(&location)`.
 
 ## What this build can and cannot cross
 

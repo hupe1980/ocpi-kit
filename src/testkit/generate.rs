@@ -350,38 +350,54 @@ downgraded! {
 /// The 2.1.1 objects: the canonical draw, crossed to the 2.1.1 shape as the edge crosses it.
 ///
 /// A 2.1.1 object names no owner, so the draw's party is lost on the way; a Session and a CDR
-/// embed a drawn Location, as OCPI 2.1.1 has them.
+/// embed a drawn Location that has the EVSE and connector they name.
 #[cfg(feature = "v2_1_1")]
 mod legacy {
-    use serde_json::Value;
-
     use super::{Cdr, Generate, Generator, Location, Session, Tariff, Token};
     use crate::convert::legacy::Parties;
     use crate::convert::wire::ObjectKind;
-    use crate::types::PartyRef;
+    use crate::types::{CiString, PartyRef};
     use crate::v2_1_1 as old;
     use crate::{CANONICAL_VERSION, VersionNumber};
 
-    fn crossed<New: Generate + serde::Serialize>(g: &mut Generator, kind: ObjectKind) -> Value {
-        let new = serde_json::to_value(g.next::<New>()).unwrap_or_default();
+    fn crossed<T: serde::de::DeserializeOwned>(
+        kind: ObjectKind,
+        new: &impl serde::Serialize,
+        at: Option<&Location>,
+    ) -> T {
+        let new = serde_json::to_value(new).unwrap_or_default();
         let owner = new["country_code"].as_str().zip(new["party_id"].as_str());
         let owner = owner.and_then(|(country, party)| PartyRef::new(country, party).ok());
         let owner = owner.unwrap_or_else(crate::testkit::test_cpo);
         let parties = if kind == ObjectKind::Token { Parties::emsp(owner) } else { Parties::cpo(owner) };
-        kind.bridge_with(&CANONICAL_VERSION, &VersionNumber::V2_1_1, new, Some(&parties))
-            .unwrap_or_else(|e| panic!("a drawn {kind} has a 2.1.1 form: {e}"))
-            .value
+        let parties = match at {
+            Some(location) => parties.at(location),
+            None => parties,
+        };
+        let old = kind
+            .bridge_with(&CANONICAL_VERSION, &VersionNumber::V2_1_1, new, Some(&parties))
+            .unwrap_or_else(|e| panic!("a drawn {kind} has a 2.1.1 form: {e}"));
+        serde_json::from_value(old.value).unwrap_or_else(|e| panic!("a crossed draw is a 2.1.1 object: {e}"))
     }
 
-    fn decoded<T: serde::de::DeserializeOwned>(value: Value) -> T {
-        serde_json::from_value(value).unwrap_or_else(|e| panic!("a crossed draw is a 2.1.1 object: {e}"))
+    /// A drawn Location that `id`, `evse_uid` and `connector_id` name.
+    fn location(g: &mut Generator, [id, evse_uid, connector_id]: [&CiString<36>; 3]) -> Location {
+        let mut location: Location = g.next();
+        location.id = id.clone();
+        if let Some(evse) = location.evses.first_mut() {
+            evse.uid = evse_uid.clone();
+            if let Some(connector) = evse.connectors.first_mut() {
+                connector.id = connector_id.clone();
+            }
+        }
+        location
     }
 
     macro_rules! legacy {
         ($($new:ty, $kind:ident => $old:ty),* $(,)?) => {$(
             impl Generate for $old {
                 fn generate(g: &mut Generator) -> Self {
-                    decoded(crossed::<$new>(g, ObjectKind::$kind))
+                    crossed(ObjectKind::$kind, &g.next::<$new>(), None)
                 }
             }
         )*};
@@ -395,18 +411,18 @@ mod legacy {
 
     impl Generate for old::sessions::Session {
         fn generate(g: &mut Generator) -> Self {
-            let mut session = crossed::<Session>(g, ObjectKind::Session);
-            session["location"] =
-                serde_json::to_value(g.next::<old::locations::Location>()).unwrap_or_default();
-            decoded(session)
+            let new: Session = g.next();
+            let at = location(g, [&new.location_id, &new.evse_uid, &new.connector_id]);
+            crossed(ObjectKind::Session, &new, Some(&at))
         }
     }
 
     impl Generate for old::cdrs::Cdr {
         fn generate(g: &mut Generator) -> Self {
-            let mut cdr = crossed::<Cdr>(g, ObjectKind::Cdr);
-            cdr["location"] = serde_json::to_value(g.next::<old::locations::Location>()).unwrap_or_default();
-            decoded(cdr)
+            let new: Cdr = g.next();
+            let used = &new.cdr_location;
+            let at = location(g, [&used.id, &used.evse_uid, &used.connector_id]);
+            crossed(ObjectKind::Cdr, &new, Some(&at))
         }
     }
 }
@@ -517,6 +533,50 @@ mod tests {
         holds::<old::tariffs::Tariff>(ObjectKind::Tariff);
         holds::<old::sessions::Session>(ObjectKind::Session);
         holds::<old::cdrs::Cdr>(ObjectKind::Cdr);
+    }
+
+    /// What the edge writes when it is not given the Location: still valid 2.1.1, and it still
+    /// says where the session was.
+    #[cfg(feature = "v2_1_1")]
+    #[test]
+    fn a_session_and_a_cdr_keep_their_place_through_2_1_1_without_the_location() {
+        use crate::convert::legacy::Parties;
+        use crate::convert::wire::ObjectKind;
+        use crate::{CANONICAL_VERSION, VersionNumber};
+
+        fn there_and_back<T: serde::Serialize + serde::de::DeserializeOwned>(
+            kind: ObjectKind,
+            new: &T,
+            seed: u64,
+        ) -> T {
+            let (cpo, msp) = (crate::testkit::test_cpo(), crate::testkit::test_msp());
+            let new = serde_json::to_value(new).unwrap();
+            let ours = Parties::cpo(cpo.clone()).with_peer(msp.clone());
+            let old = kind.bridge_with(&CANONICAL_VERSION, &VersionNumber::V2_1_1, new, Some(&ours)).unwrap();
+            let invalid = old.lossy.iter().find(|loss| loss.reason.starts_with("not valid"));
+            assert!(invalid.is_none(), "seed {seed}: {invalid:?}\n{:#}", old.value);
+            let theirs = Parties::emsp(msp).with_peer(cpo);
+            let back = kind.bridge_with(&VersionNumber::V2_1_1, &CANONICAL_VERSION, old.value, Some(&theirs));
+            serde_json::from_value(back.unwrap_or_else(|e| panic!("seed {seed}: {e}")).value).unwrap()
+        }
+
+        for seed in 0..SEEDS {
+            let session: Session = Generator::new(seed).next();
+            let back = there_and_back(ObjectKind::Session, &session, seed);
+            assert_eq!(
+                (&back.location_id, &back.evse_uid, &back.connector_id),
+                (&session.location_id, &session.evse_uid, &session.connector_id),
+                "seed {seed}"
+            );
+            let cdr: Cdr = Generator::new(seed).next();
+            let back = there_and_back(ObjectKind::Cdr, &cdr, seed).cdr_location;
+            let used = &cdr.cdr_location;
+            assert_eq!(
+                (&back.id, &back.evse_uid, &back.connector_id, &back.connector_standard),
+                (&used.id, &used.evse_uid, &used.connector_id, &used.connector_standard),
+                "seed {seed}"
+            );
+        }
     }
 
     #[test]

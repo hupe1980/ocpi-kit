@@ -23,7 +23,8 @@
 //!
 //! With this feature the `client` and `server` layers speak to a 2.1.1 partner from the canonical
 //! model: [`convert::legacy`](crate::convert::legacy) crosses each object, told who is the CPO and
-//! who is the eMSP on the connection.
+//! who is the eMSP on the connection. A Session and a CDR embed their Location here, so give it to
+//! [`Parties::at`](crate::convert::legacy::Parties::at); without it, placeholders are reported.
 //! [`Quirks::for_version`](crate::transport::Quirks::for_version) sets the two flags such a peer
 //! needs: it does not Base64-encode the `Authorization` token, and it has no routing headers.
 //!
