@@ -6,6 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.12.2] — 2026-12-25
+
+A `PATCH` crosses a hub, and a refused one says who has to act.
+
+### Fixed
+
+- **A hub refused every `PATCH` between a 2.2.1 and a 2.3.0 party**, EVSE status updates included: it
+  read the patch as a whole object. It now crosses field by field.
+- **A server answered `3000` to a patch its sender had got wrong**: a field the sender's version does
+  not have, such as `end_date_time` in 2.1.1, or a malformed `total_cost`. Both are `2001` now, and
+  the message names the right field. A correct field that cannot cross alone stays `3000`.
+- A request refused at the version edge is answered with its `X-Request-ID` and `X-Correlation-ID`.
+
+### Added
+
+- `Selected::into_peer(&theirs, &ours)`: the `Peer` for a party that was registered with.
+- `Selected::quirks`: among others, whether the partner only reads the token unencoded.
+- `BridgeError::UnknownField`, returned by `ObjectKind::patch` where it returned `Refused` for a field
+  the version does not have.
+
 ## [0.12.1] — 2026-12-25
 
 Sessions reach OCPI 2.1.1 partners, with the real Location when you have it.
@@ -686,7 +706,8 @@ extract the specification's own examples into the round-trip suite.
 
 Name reservation. No functionality.
 
-[Unreleased]: https://github.com/hupe1980/ocpi-kit/compare/v0.12.1...HEAD
+[Unreleased]: https://github.com/hupe1980/ocpi-kit/compare/v0.12.2...HEAD
+[0.12.2]: https://github.com/hupe1980/ocpi-kit/compare/v0.12.1...v0.12.2
 [0.12.1]: https://github.com/hupe1980/ocpi-kit/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/hupe1980/ocpi-kit/compare/v0.10.0...v0.11.0

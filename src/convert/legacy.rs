@@ -994,62 +994,60 @@ pub(crate) enum PatchField {
     Translated,
     /// The field cannot be translated on its own.
     Refused,
+    /// The version the patch is written in has no such field, and the other one gives the name a
+    /// meaning.
+    Unknown,
 }
 
 /// How `field` of a `kind` patch crosses; `up` is 2.1.1 → 2.2.1.
 #[allow(clippy::match_same_arms)] // one arm per object reads as the table it is
 pub(crate) fn patch_field(kind: ObjectKind, field: &str, up: bool) -> PatchField {
-    use PatchField::{Refused, Renamed, Same, Translated};
+    use PatchField::{Refused, Renamed, Same, Translated, Unknown};
     match (kind, field) {
         (ObjectKind::Session, "start_datetime") if up => Renamed("start_date_time"),
         (ObjectKind::Session, "end_datetime") if up => Renamed("end_date_time"),
         (ObjectKind::Session, "start_date_time") if !up => Renamed("start_datetime"),
         (ObjectKind::Session, "end_date_time") if !up => Renamed("end_datetime"),
         (ObjectKind::Session, "total_cost") => Translated,
+        (ObjectKind::Session, "auth_id" | "location") => refused_in(up),
+        (ObjectKind::Session, "start_datetime" | "end_datetime" | "start_date_time" | "end_date_time") => {
+            Unknown
+        }
         (
             ObjectKind::Session,
-            "auth_id"
-            | "cdr_token"
-            | "location"
+            "cdr_token"
             | "location_id"
             | "evse_uid"
             | "connector_id"
             | "authorization_reference"
             | "country_code"
-            | "party_id"
-            | "start_datetime"
-            | "end_datetime"
-            | "start_date_time"
-            | "end_date_time",
-        ) => Refused,
+            | "party_id",
+        ) => refused_in(!up),
         (ObjectKind::Connector, "voltage") if up => Renamed("max_voltage"),
         (ObjectKind::Connector, "amperage") if up => Renamed("max_amperage"),
         (ObjectKind::Connector, "max_voltage") if !up => Renamed("voltage"),
         (ObjectKind::Connector, "max_amperage") if !up => Renamed("amperage"),
         (ObjectKind::Connector, "tariff_id") if up => Translated,
-        (
-            ObjectKind::Connector,
-            "voltage" | "amperage" | "max_voltage" | "max_amperage" | "tariff_id" | "tariff_ids"
-            | "max_electric_power",
-        ) => Refused,
+        (ObjectKind::Connector, "voltage" | "amperage" | "max_voltage" | "max_amperage" | "tariff_id") => {
+            Unknown
+        }
+        (ObjectKind::Connector, "tariff_ids" | "max_electric_power") => refused_in(!up),
         (ObjectKind::Token, "auth_id") if up => Renamed("contract_id"),
         (ObjectKind::Token, "contract_id") if !up => Renamed("auth_id"),
+        (ObjectKind::Token, "auth_id" | "contract_id") => Unknown,
         (
             ObjectKind::Token,
-            "auth_id"
-            | "contract_id"
-            | "country_code"
-            | "party_id"
-            | "group_id"
-            | "default_profile_type"
-            | "energy_contract",
-        ) => Refused,
+            "country_code" | "party_id" | "group_id" | "default_profile_type" | "energy_contract",
+        ) => refused_in(!up),
         (ObjectKind::Token, "type") if !up => Refused,
+        (ObjectKind::Location, "type") => refused_in(up),
         (
             ObjectKind::Location,
-            "type" | "parking_type" | "publish" | "publish_allowed_to" | "state" | "country_code"
-            | "party_id" | "evses" | "opening_times" | "energy_mix" | "time_zone" | "postal_code",
-        ) => Refused,
+            "parking_type" | "publish" | "publish_allowed_to" | "state" | "country_code" | "party_id",
+        ) => refused_in(!up),
+        (ObjectKind::Location, "evses" | "opening_times" | "energy_mix" | "time_zone" | "postal_code") => {
+            Refused
+        }
         (ObjectKind::Evse, "connectors") => Refused,
         (
             ObjectKind::Location
@@ -1062,6 +1060,11 @@ pub(crate) fn patch_field(kind: ObjectKind, field: &str, up: bool) -> PatchField
         // Nothing else has a PATCH in OCPI.
         _ => Refused,
     }
+}
+
+/// A field that cannot cross alone, in a patch whose version has it (`known`) or does not.
+const fn refused_in(known: bool) -> PatchField {
+    if known { PatchField::Refused } else { PatchField::Unknown }
 }
 
 /// Translates the value of a [`PatchField::Translated`] field.

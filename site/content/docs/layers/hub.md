@@ -118,6 +118,9 @@ let response = relayed.outcome?;
 //   "version bridged with 1 loss(es): /help_phone: OCPI 2.2.1 has no Location.help_phone"
 ```
 
+A `PATCH` crosses [field by field](@/docs/concepts/versions.md#merge-patches), so an EVSE status
+update gets through; one that cannot is answered `2001` or `4000` and is not relayed.
+
 Same version, no body, or an object whose wire format did not change: the bytes pass through
 untouched. Only the remaining case decodes and re-encodes.
 

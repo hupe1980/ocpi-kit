@@ -3,7 +3,7 @@
 use http::Method;
 
 use crate::client::Transport;
-use crate::convert::wire::{ObjectKind, Payload, bridgeable_without_parties as bridgeable};
+use crate::convert::wire::{ObjectKind, Payload, Uncarried, bridgeable_without_parties as bridgeable};
 use crate::convert::{Converted, Lossy};
 use crate::transport::{
     OcpiError, OcpiRequest, OcpiResponse, RequestIds, RoutingHeaders, RoutingScenario, StatusCode,
@@ -375,10 +375,14 @@ impl<'a> Forwarder<'a> {
         }
         let value: serde_json::Value =
             serde_json::from_slice(body).map_err(|e| OcpiError::MalformedJson(e.to_string()))?;
+        let is_patch = request.method == Method::PATCH;
         let converted =
-            kind.bridge(&request.version, their_version, value).map_err(|e| OcpiError::Remote {
-                status_code: StatusCode::INVALID_PARAMETERS,
-                status_message: Some(e.to_string()),
+            kind.carry_request(is_patch, &request.version, their_version, value, None).map_err(|error| {
+                let (status_code, error) = match error {
+                    Uncarried::Sender(e) => (StatusCode::INVALID_PARAMETERS, e),
+                    Uncarried::Crossing(e) => (StatusCode::HUB_ERROR, e),
+                };
+                OcpiError::Remote { status_code, status_message: Some(error.to_string()) }
             })?;
         let bytes =
             serde_json::to_vec(&converted.value).map_err(|e| OcpiError::MalformedJson(e.to_string()))?;

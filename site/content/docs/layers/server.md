@@ -85,7 +85,7 @@ let app = OcpiRouter::new(root_url, tokens)
 * **Your handler learns what the translation cost.** `context.lossy` lists what the request lost
   on the way in and every value that had to be assumed; it is empty for a 2.3.0 partner. Every
   account, request or response, is logged too: a warning for 2.2.1, `debug` for 2.1.1.
-* **A merge patch crosses field by field**, or is refused naming the field; see
+* **A merge patch crosses field by field**, or is refused naming the field and who has to act; see
   [Merge patches](@/docs/concepts/versions.md#merge-patches).
 
 The canonical version pays for none of this: its requests are not buffered or rewritten. `build()`

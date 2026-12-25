@@ -280,6 +280,42 @@ async fn a_2_1_1_location_push_tells_the_handler_what_the_translation_assumed() 
     assert!(message.contains("`type`") && message.contains("PUT instead"), "{message}");
 }
 
+#[tokio::test]
+async fn a_refused_patch_says_whose_fault_it_is_and_carries_the_ids() {
+    let msp = start(Role::Emsp, &[V2_1_1]).await;
+    let session = sample::session("S-1").unwrap();
+    msp.peer.sessions.put(session.clone());
+    let base = msp.root.join("2.1.1/receiver");
+    // What 2.1.1 does not define, or a value that is none, is the sender's to correct. A field
+    // 2.1.1 does define and that cannot cross alone is not.
+    for (path, patch, code, says) in [
+        ("sessions/NL/TNM/S-1", json!({"end_date_time": "2024-01-15T11:00:00Z"}), 2001, "`end_datetime`"),
+        ("sessions/NL/TNM/S-1", json!({"cdr_token": {}}), 2001, "no `cdr_token`"),
+        ("sessions/NL/TNM/S-1", json!({"total_cost": "abc"}), 2001, "/total_cost"),
+        ("locations/NL/TNM/LOC1", json!({"help_phone": "+31"}), 2001, "no `help_phone`"),
+        ("locations/NL/TNM/LOC1", json!({"type": "OTHER"}), 3000, "PUT instead"),
+    ] {
+        let mut patch = patch;
+        patch["last_updated"] = json!("2024-02-01T00:00:00Z");
+        let response = reqwest::Client::new()
+            .patch(base.join(path).as_str())
+            .header("Authorization", "Token test-token-c")
+            .header("X-Request-ID", "request-1")
+            .header("X-Correlation-ID", "correlation-1")
+            .json(&patch)
+            .send()
+            .await
+            .expect("the server answers");
+        let ids = ["x-request-id", "x-correlation-id"].map(|h| response.headers().get(h).cloned());
+        let answer: Value = response.json().await.expect("an envelope");
+        assert_eq!(answer["status_code"], code, "{patch}: {answer}");
+        assert!(answer["status_message"].as_str().is_some_and(|m| m.contains(says)), "{patch}: {answer}");
+        assert_eq!(ids.map(|id| id.expect("echoed")), ["request-1", "correlation-1"], "{patch}");
+    }
+    assert_eq!(msp.peer.sessions.get("S-1"), Some(session), "nothing was applied");
+    assert!(msp.accounts.lock().expect("not poisoned").is_empty(), "no handler ran");
+}
+
 // ---------------------------------------------------------------------------------------------
 // A registered version is the only one a platform may call
 // ---------------------------------------------------------------------------------------------
@@ -371,6 +407,32 @@ async fn the_client_registers_with_a_2_1_1_platform_and_speaks_its_version() {
     // Real-time authorisation, which 2.1.1 answers without the Token.
     let info = client.peer(&peer, test_cpo()).tokens().authorize("012345678", None, None).await;
     assert_eq!(info.expect("a known token").token.uid.as_str(), "012345678");
+}
+
+/// The other side of the handshake: the partner POSTed its credentials here, and this party reads
+/// the partner's versions with the token in them.
+#[tokio::test]
+async fn a_party_that_is_registered_with_gets_a_peer_that_works() {
+    let msp = start(Role::Emsp, &[V2_1_1]).await;
+    let client = client();
+    let ours = sample::credentials("cpo-token", "https://cpo.example.com/ocpi/versions").unwrap();
+    let theirs = msp.peer.credentials();
+    let selected = Registration::new(msp.root.join("versions"), test_token("a"))
+        .discover(client.transport())
+        .await
+        .expect("the unencoded token is tried")
+        .select_best(client.transport())
+        .await
+        .expect("2.1.1");
+    assert!(selected.quirks().send_unencoded_token);
+
+    // Not the token the versions were read with: the one in the credentials.
+    let peer = selected.into_peer(&theirs, &ours).expect("one CPO, one eMSP");
+    assert!(peer.quirks().send_unencoded_token);
+    assert_eq!((peer.version(), peer.default_party()), (&V2_1_1, Some(&test_msp())));
+    assert_eq!(peer.acting_as(), Some(&PartyRole::new(test_cpo(), Role::Cpo)));
+    let info = client.peer(&peer, test_cpo()).tokens().authorize("012345678", None, None).await;
+    assert_eq!(info.expect("a call that is let in").token.uid.as_str(), "012345678");
 }
 
 #[tokio::test]

@@ -16,13 +16,13 @@ server.
 | Flag | What it tolerates |
 |---|---|
 | `accept_unencoded_token` | A peer sending the credentials token without base64 encoding (very common with pre-2.2 implementations) |
-| `send_unencoded_token` | A peer that only accepts it unencoded |
+| `send_unencoded_token` | A peer that only accepts it unencoded. `Registration::discover` finds out by itself |
 | `omit_routing_headers` | 2.1.1 peers, where the `OCPI-to-*` headers do not exist |
 | `case_insensitive_module_ids` | `Booking` vs `bookings`, and other casing drift in module ids |
 | `peer_max_page_limit` | Clamps this client's outgoing `limit` to what **the peer** tolerates. Named for the side it describes: `ServerConfig::max_page_limit` is the cap *this* process puts on the pages it serves |
 | `lenient_content_type` | A peer sending something other than `application/json` |
 
-Six flags, and **every one of them changes behaviour**. That is enforced rather than hoped:
+Six flags, and every one of them changes behaviour:
 `cargo run -p xtask -- dead-config` fails the build if a public field of `Quirks` — or of
 `ClientConfig`, `RetryPolicy`, `ServerConfig`, `PricingPolicy` or `UrlPolicy` — is only ever
 assigned and never read.

@@ -63,8 +63,9 @@ impl Registration {
 
     /// Uses a specific interoperability profile while talking to this peer.
     ///
-    /// Useful when the peer is known to be a 2.1.1 implementation before its version is
-    /// discovered, since those do not Base64-encode the token.
+    /// Rarely needed: without it, [`discover`](Self::discover) finds out by itself whether the peer
+    /// reads the token Base64-encoded, and [`Selected::quirks`] says what it found. With it, the
+    /// profile is used as given and nothing is tried.
     #[must_use]
     pub fn with_quirks(mut self, quirks: Quirks) -> Self {
         self.quirks_override = Some(quirks);
@@ -72,6 +73,9 @@ impl Registration {
     }
 
     /// `GET {versions_url}` with `CREDENTIALS_TOKEN_A`.
+    ///
+    /// A `401` is tried once more with the token unencoded, as platforms from before OCPI 2.2 read
+    /// it.
     ///
     /// # Errors
     ///
@@ -203,6 +207,31 @@ impl Selected {
         &self.details
     }
 
+    /// How this peer has to be called: the profile of its version, and whether it only reads the
+    /// credentials token unencoded.
+    #[must_use]
+    pub const fn quirks(&self) -> &Quirks {
+        &self.quirks
+    }
+
+    /// The peer, for the party that **was registered with**: it answers a `POST` of `theirs` and
+    /// never calls [`register`](Self::register).
+    ///
+    /// > *The Receiver stores `CREDENTIALS_TOKEN_B` and uses it for any requests to the Sender
+    /// > Platform, including the version information and details.*
+    ///
+    /// So a credentials handler reads the versions with the token in `theirs`, selects, calls this,
+    /// and answers with `ours`. The [`Peer`] authenticates with the token in `theirs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OcpiError::Unsupported`] on OCPI 2.1.1 when `ours` does not hold exactly one CPO
+    /// or eMSP role.
+    pub fn into_peer(self, theirs: &Credentials, ours: &Credentials) -> Result<Peer, OcpiError> {
+        let us = self.parties(ours)?;
+        Ok(peer_from(self.version, self.quirks, self.versions_url, &self.details, theirs, us))
+    }
+
     /// Checks that the peer implements everything this party needs.
     ///
     /// > *In case the Sender (starting the credentials exchange process) cannot find the endpoints
@@ -258,8 +287,7 @@ impl Selected {
         })?;
         let request = self.credentials_request(Method::POST, url, credentials)?;
         let theirs = self.their_credentials(transport, &request, &self.token_a, credentials).await?;
-        let us = self.parties(credentials)?;
-        Ok(peer_from(self.version, self.quirks, self.versions_url, &self.details, &theirs, us))
+        self.into_peer(&theirs, credentials)
     }
 
     /// `PUT {credentials}`, for a peer this party is already registered with.
@@ -285,8 +313,7 @@ impl Selected {
         })?;
         let request = self.credentials_request(Method::PUT, url, credentials)?;
         let theirs = self.their_credentials(transport, &request, current_token, credentials).await?;
-        let us = self.parties(credentials)?;
-        Ok(peer_from(self.version, self.quirks, self.versions_url, &self.details, &theirs, us))
+        self.into_peer(&theirs, credentials)
     }
 
     /// A credentials request whose body is written in the version that was negotiated.

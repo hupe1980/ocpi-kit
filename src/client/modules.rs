@@ -1725,7 +1725,9 @@ fn bridge_error(error: BridgeError, kind: ObjectKind) -> OcpiError {
             "an OCPI 2.1.1 {kind} does not say who owns it: build the Peer with PeerBuilder::acting_as, and \
              with the party it registered"
         )),
-        refused @ BridgeError::Refused { .. } => OcpiError::Unsupported(refused.to_string()),
+        refused @ (BridgeError::Refused { .. } | BridgeError::UnknownField { .. }) => {
+            OcpiError::Unsupported(refused.to_string())
+        }
     }
 }
 
