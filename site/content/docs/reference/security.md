@@ -29,8 +29,8 @@ An OCPI object URL ends in identifiers, and a Tokens URL in a card uid: `tokens/
 `tokens/{country}/{party}/{uid}`. The client therefore shows a URL only **up to the module
 endpoint** — `https://emsp.example.com/ocpi/2.3.0/tokens/…` — in the `url.full` span field, in its
 retry log line and in `UrlRefused`, `NotFound` and `MethodNotAllowed`. A redirect target is shown by
-its origin alone. A query string is never shown. The request and correlation IDs are what you find
-a request by.
+its origin alone. A query string is never shown. The server records no path at all. The request and correlation IDs are what you find
+a request by; [Telemetry](@/docs/reference/telemetry.md) lists every field.
 
 ## A partner calls the version it registered
 
@@ -148,6 +148,11 @@ Rate limiting is the deployment's too; answering it is the crate's. A handler re
 `OcpiError::TooManyRequests` for a `429` with `Retry-After`. On the client side a hint can delay a
 `GET` retry but never park it: one longer than `RetryPolicy::max_delay` ends the retries, and an
 unparseable `Retry-After` is ignored.
+
+**A partner's document cannot panic your process.** Numbers off the wire have a
+[range](@/docs/concepts/numbers.md#the-range) in which sums and products do not overflow, and the pricing
+engine checks each factor before it multiplies. Pricing time is linear in the number of Charging Periods.
+A refusal quotes at most a short, escaped prefix of what was sent.
 
 ## The supply chain
 

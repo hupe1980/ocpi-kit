@@ -36,8 +36,11 @@ This is the rule that OCPI implementations get wrong most often:
 
 A `2001 Invalid or missing parameters` is a **200**. A `2003 Unknown Location` is a **200**. Malformed
 JSON is a 400, an authentication failure a 401, a missing resource a 404, a credentials call in the
-wrong state a 405, and a rate limit a 429 with `Retry-After` — that is the whole list. `OcpiError::http_status()` encodes the complete rule, so the mapping happens once
-and correctly rather than at every handler.
+wrong state a 405, and a rate limit a 429 with `Retry-After`. That is the whole list, and
+`OcpiError::http_status()` encodes it.
+
+A body that does not decode is `OcpiError::Decode { path, message }`. `path` is the RFC 6901 pointer to the
+value, such as `/evses/0/uid`, and is empty when the document as a whole is the problem.
 
 `StatusClass` groups the codes the way the specification does: `1xxx` success, `2xxx` client error,
 `3xxx` server error, `4xxx` hub error.

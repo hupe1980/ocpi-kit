@@ -17,6 +17,10 @@ http = "1"
 path = ".."
 features = ["full"]
 
+[features]
+# The exact JSON boundary, where serde_json hands numbers over as 128-bit integers and literals.
+exact-json = ["ocpi-kit/exact-json"]
+
 # Fuzz targets are their own binaries, and the workspace must not build them by default.
 [workspace]
 members = ["."]

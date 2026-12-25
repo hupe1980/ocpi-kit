@@ -58,6 +58,7 @@
   "description": {{ config.description | json_encode | safe }},
   "url": "{{ config.base_url }}",
   "codeRepository": "{{ config.extra.repo }}",
+  "sameAs": ["{{ config.extra.crate }}", "{{ config.extra.api_docs }}"],
   "programmingLanguage": "Rust",
   "license": ["https://spdx.org/licenses/MIT.html", "https://spdx.org/licenses/Apache-2.0.html"],
   "author": { "@type": "Person", "name": "{{ config.extra.author }}" },

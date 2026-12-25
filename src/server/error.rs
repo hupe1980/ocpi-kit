@@ -4,7 +4,7 @@ use axum::response::{IntoResponse, Response};
 use http::{HeaderMap, HeaderValue, StatusCode as HttpStatus};
 
 use crate::transport::headers::APPLICATION_JSON;
-use crate::transport::{OcpiError, OcpiResponse, RequestIds, RoutingHeaders};
+use crate::transport::{OcpiError, OcpiResponse, RequestIds, RoutingHeaders, StatusCode};
 use crate::types::Validate;
 
 /// An OCPI response on its way out: the envelope, plus the headers that must accompany it.
@@ -148,7 +148,7 @@ impl<T: serde::Serialize> IntoResponse for OcpiReply<T> {
                 return internal_error(&format!("cannot serialise the response: {e}"), &headers);
             }
         };
-        (self.http_status, headers, body).into_response()
+        answer(self.http_status, headers, body, self.envelope.status_code)
     }
 }
 
@@ -205,7 +205,7 @@ impl IntoResponse for OcpiErrorResponse {
         let status = HttpStatus::from_u16(self.error.http_status()).unwrap_or(HttpStatus::OK);
         let envelope: OcpiResponse<()> = self.error.to_response();
         match serde_json::to_vec(&envelope) {
-            Ok(body) => (status, headers, body).into_response(),
+            Ok(body) => answer(status, headers, body, envelope.status_code),
             Err(e) => internal_error(&format!("cannot serialise the error: {e}"), &headers),
         }
     }
@@ -215,6 +215,14 @@ impl IntoResponse for OcpiError {
     fn into_response(self) -> Response {
         OcpiErrorResponse::new(self).into_response()
     }
+}
+
+/// The response, with its OCPI status code where the request's span finds it without reading the
+/// body back.
+fn answer(status: HttpStatus, headers: HeaderMap, body: Vec<u8>, code: StatusCode) -> Response {
+    let mut response = (status, headers, body).into_response();
+    response.extensions_mut().insert(code);
+    response
 }
 
 /// The last resort, when even serialising the envelope failed.
@@ -236,7 +244,6 @@ pub use http::StatusCode as HttpStatusCode;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::StatusCode;
     use crate::transport::headers::{X_CORRELATION_ID, X_REQUEST_ID};
     use axum::body::to_bytes;
 

@@ -118,6 +118,8 @@ pub mod tariffs;
 #[cfg_attr(docsrs, doc(cfg(feature = "testkit")))]
 pub mod testkit;
 
+#[cfg(any(feature = "transport", feature = "convert"))]
+mod decode;
 mod version;
 
 pub use version::{InterfaceRole, ModuleId, VersionNumber};

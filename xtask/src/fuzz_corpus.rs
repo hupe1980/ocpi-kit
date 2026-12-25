@@ -50,9 +50,14 @@ pub fn seed(root: &Path) -> Result<bool, Failure> {
     }
     let corpus = root.join("fuzz/corpus");
 
-    let all = collect(&fixtures, |_| true)?;
-    let cdrs = collect(&fixtures, |name| name.starts_with("cdr") || name.contains("_cdr"))?;
-    let tariffs = collect(&fixtures, |name| name.starts_with("tariff"))?;
+    let mut all = collect(&fixtures, |_| true)?;
+    all.extend(extremes(&all));
+    let mut cdrs = collect(&fixtures, |name| name.starts_with("cdr") || name.contains("_cdr"))?;
+    cdrs.truncate(6);
+    cdrs.extend(extremes(&cdrs));
+    let mut tariffs = collect(&fixtures, |name| name.starts_with("tariff"))?;
+    tariffs.truncate(6);
+    tariffs.extend(extremes(&tariffs));
     let patches = collect(&fixtures, |name| name.contains("patch"))?;
     let locations = collect(&fixtures, |name| name.starts_with("location_example"))?;
 
@@ -96,6 +101,39 @@ fn collect(fixtures: &Path, wanted: impl Fn(&str) -> bool) -> Result<Vec<(String
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
+}
+
+/// Each document again with every number at the edge of what arithmetic survives: the largest one a
+/// `Number` holds, and one past what a decimal does.
+///
+/// A fuzzer that mutates bytes writes a 31-digit number about never, and that is where a
+/// conversion which looks infallible panics.
+fn extremes(documents: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
+    const MARK: &str = "\u{0}number\u{0}";
+    fn mark(value: &mut serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Number(_) => {
+                *value = MARK.into();
+                true
+            }
+            serde_json::Value::Array(items) => items.iter_mut().fold(false, |any, v| mark(v) | any),
+            serde_json::Value::Object(map) => map.values_mut().fold(false, |any, v| mark(v) | any),
+            _ => false,
+        }
+    }
+    let quoted = serde_json::Value::from(MARK).to_string();
+    let mut out = Vec::new();
+    for (name, body) in documents {
+        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else { continue };
+        if !mark(&mut value) {
+            continue;
+        }
+        for number in ["100000000000000", "-1000000000000000000000000000000"] {
+            let text = value.to_string().replace(&quoted, number);
+            out.push((format!("{name}~{}", number.len()), text.into_bytes()));
+        }
+    }
+    out
 }
 
 /// Each document, and each object nested in it, once per object it decodes as, behind that

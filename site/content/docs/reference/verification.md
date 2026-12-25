@@ -262,6 +262,13 @@ Seeding spares the fuzzer rediscovering that OCPI documents are JSON. A nightly 
 target for five minutes, carries the corpus over from the previous night, and keeps whatever
 crashes.
 
+The nightly run covers the number-reading targets twice, with and without `exact-json`, because the two
+builds read numbers through different code.
+
+`tests/hostile_numbers.rs` covers the same ground without a fuzzer: it puts the largest number that decodes
+into every decimal field of generated Sessions, CDRs and Tariffs, then validates, prices, verifies, lints
+and converts them.
+
 ## Mutation testing
 
 `cargo mutants` over the pricing engine: 169 mutants, 121 caught, 32 unviable, 12 timeouts, 4
@@ -317,7 +324,8 @@ Indicative figures from one developer machine — the ratios are the point:
 | **sum 1000 `Decimal`s** | **4.4 µs** |
 | **sum 1000 `f64`s** | **0.46 µs** |
 | apply a merge patch to a Location | 12.7 µs |
-| price one session against a complex tariff | 0.8 µs |
+| price one session against a complex tariff | 0.7 µs |
+| price a CDR of 1920 Charging Periods | 0.5 ms |
 
 Exact arithmetic is about **9× slower** than binary floating point, and a thousand decimal
 additions still cost under 2% of decoding the page they arrived on. The arithmetic is not where

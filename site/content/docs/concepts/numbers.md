@@ -23,9 +23,8 @@ let sum: Number = ["0.1", "0.2"].into_iter().map(|s| s.parse().unwrap()).sum();
 assert_eq!(sum.to_string(), "0.3");   // exactly, not 0.30000000000000004
 ```
 
-No OCPI `number` in this crate is an `f64`, and
-`cargo run -p xtask -- no-floats` fails the build if a float appears in the wire models or the
-pricing engine. The single documented exception is the JSON boundary itself.
+CI fails if a float appears in the wire models or the pricing engine. The one exception is the JSON
+boundary itself.
 
 ## The JSON boundary
 
@@ -68,8 +67,7 @@ assert_eq!(serde_json::to_string(&vat)?, "20");       // an integer stays an int
 
 In both modes input is normalised (`5.00` decodes to `5`, as the float path would), so the same
 JSON gives the same `Number`. A literal with more significant digits than a decimal holds (28) is
-rounded to 28 rather than refused; a magnitude beyond the decimal range is refused, quoting a
-bounded prefix of the literal.
+rounded to 28 rather than refused.
 
 A peer that sends a number as a JSON *string* (`"0.25"`) is tolerated on input and parsed exactly;
 output is always a JSON number.
@@ -81,6 +79,17 @@ For roughly one in two thousand four-decimal values in OCPI's ordinary range it 
 trailing digit: `4106.9638` becomes `4106.963800000001`. `ocpi-kit` goes through the shortest
 decimal string that round-trips the `f64` instead, which is what Rust's `{}` for `f64` produces
 and which for anything `serde_json` could have parsed is exactly the decimal the peer wrote.
+
+## The range
+
+A number read from JSON or parsed from text lies between -10<sup>14</sup> and 10<sup>14</sup>
+(`Number::MAX`). Anything beyond is a decode error that names the field, whichever `serde` entry point
+or JSON mode read it.
+
+That is far more than any price, energy or duration, and small enough that numbers off the wire can be
+added up by the thousand and multiplied with each other without overflowing. **A partner's number
+cannot make your arithmetic panic.** Values you build yourself with `Number::new` are not limited; for
+those, `checked_add` and its siblings return `None` instead of panicking.
 
 ## What it costs
 

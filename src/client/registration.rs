@@ -359,7 +359,7 @@ impl Selected {
             return Ok(None);
         }
         let value = serde_json::to_value(credentials)
-            .map_err(|e| OcpiError::Decode { path: "/".to_owned(), message: e.to_string() })?;
+            .map_err(|e| OcpiError::Decode { path: String::new(), message: e.to_string() })?;
         let converted = ObjectKind::Credentials
             .bridge_with(&crate::CANONICAL_VERSION, &self.version, value, self.parties(credentials)?.as_ref())
             .map_err(|e| OcpiError::Unsupported(e.to_string()))?;
@@ -383,8 +383,7 @@ impl Selected {
         let converted = ObjectKind::Credentials
             .bridge_with(&self.version, &crate::CANONICAL_VERSION, value, self.parties(ours)?.as_ref())
             .map_err(|e| OcpiError::Unsupported(e.to_string()))?;
-        serde_json::from_value(converted.value)
-            .map_err(|e| OcpiError::Decode { path: "/".to_owned(), message: e.to_string() })
+        Ok(crate::decode::from_value(&converted.value)?)
     }
 }
 

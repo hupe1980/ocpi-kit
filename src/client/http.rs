@@ -101,7 +101,7 @@ impl OcpiRequest {
     pub fn with_body<T: Serialize>(mut self, body: &T) -> Result<Self, OcpiError> {
         self.body = Some(
             serde_json::to_vec(body)
-                .map_err(|e| OcpiError::Decode { path: "/".to_owned(), message: e.to_string() })?,
+                .map_err(|e| OcpiError::Decode { path: String::new(), message: e.to_string() })?,
         );
         Ok(self)
     }
@@ -345,10 +345,7 @@ impl Transport {
             });
         }
 
-        let mut de = serde_json::Deserializer::from_slice(&bytes);
-        let envelope: OcpiResponse<T> = serde_path_to_error::deserialize(&mut de).map_err(|e| {
-            OcpiError::Decode { path: e.path().to_string(), message: e.into_inner().to_string() }
-        })?;
+        let envelope: OcpiResponse<T> = crate::decode::from_slice(&bytes)?;
         span.record("ocpi.status_code", envelope.status_code.get());
         Ok((envelope, headers))
     }

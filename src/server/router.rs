@@ -2192,6 +2192,7 @@ impl OcpiRouter {
             .iter()
             .map(|v| crate::v2_3_0::versions::Version::new(v.clone(), self.root.join(v.as_str())))
             .collect();
+        let root_state = state_for(&crate::CANONICAL_VERSION, self.root.clone());
         let mut app = Router::new()
             .route(
                 "/versions",
@@ -2202,7 +2203,8 @@ impl OcpiRouter {
                     Ok(OcpiReply::ok(listed.clone()).with_ids(ids.0))
                 }),
             )
-            .with_state(state_for(&crate::CANONICAL_VERSION, self.root.clone()));
+            .with_state(Arc::clone(&root_state))
+            .layer(axum::middleware::from_fn_with_state(root_state, super::bridge::record));
 
         for version in &self.versions {
             let state = state_for(version, self.root.join(version.as_str()));
@@ -2217,8 +2219,18 @@ impl OcpiRouter {
                         Ok(OcpiReply::ok(details.wire_details()).with_ids(context.ids))
                     }),
                 )
+                // Answers in the envelope too, so a mistyped URL is still a readable OCPI error.
+                .fallback(async || {
+                    OcpiErrorResponse::new(OcpiError::NotFound("no such endpoint here".to_owned()))
+                })
+                .method_not_allowed_fallback(async || {
+                    OcpiErrorResponse::new(OcpiError::MethodNotAllowed(
+                        "this endpoint does not take this method".to_owned(),
+                    ))
+                })
                 .with_state(Arc::clone(&state))
-                .layer(axum::middleware::from_fn_with_state(state, super::bridge::edge));
+                .layer(axum::middleware::from_fn_with_state(Arc::clone(&state), super::bridge::edge))
+                .layer(axum::middleware::from_fn_with_state(state, super::bridge::record));
             app = app.nest(&format!("/{version}"), served);
         }
         app
@@ -2292,7 +2304,7 @@ fn partial_object<T>(body: &[u8]) -> Result<crate::transport::Patch<T>, OcpiErro
     let value: serde_json::Value =
         serde_json::from_slice(body).map_err(|e| OcpiError::MalformedJson(e.to_string()))?;
     if !value.is_object() {
-        return Err(OcpiError::Decode { path: "/".to_owned(), message: "expected a JSON object".to_owned() });
+        return Err(OcpiError::Decode { path: String::new(), message: "expected a JSON object".to_owned() });
     }
     Ok(crate::transport::Patch::from_value(value))
 }
@@ -2398,11 +2410,7 @@ fn decode_optional_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<O
     if trimmed.is_empty() || trimmed == b"{}" {
         return Ok(None);
     }
-    let mut de = serde_json::Deserializer::from_slice(trimmed);
-    serde_path_to_error::deserialize(&mut de).map(Some).map_err(|e| OcpiError::Decode {
-        path: format!("/{}", e.path()),
-        message: e.into_inner().to_string(),
-    })
+    Ok(Some(crate::decode::from_slice(trimmed)?))
 }
 
 fn status_of(created: super::traits::Created) -> http::StatusCode {
@@ -2540,11 +2548,7 @@ fn parse_command(name: &str, body: &[u8]) -> Result<crate::v2_3_0::commands::Com
     };
 
     fn decode<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, OcpiError> {
-        let mut de = serde_json::Deserializer::from_slice(body);
-        serde_path_to_error::deserialize(&mut de).map_err(|e| OcpiError::Decode {
-            path: format!("/{}", e.path()),
-            message: e.into_inner().to_string(),
-        })
+        Ok(crate::decode::from_slice(body)?)
     }
 
     match CommandType::from(name) {

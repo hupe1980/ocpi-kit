@@ -2,7 +2,7 @@
 
 > A Rust crate for OCPI (Open Charge Point Interface), the EV roaming protocol between CPOs, eMSPs and hubs. Exact wire models for OCPI 2.3.0 edition 2, 2.2.1 and 2.1.1, an async client, an axum server, hub routing, a tariff engine, a conformance runner, a mock peer and a CLI, behind cargo features. MIT or Apache-2.0.
 
-Install with `cargo add ocpi-kit`; default features are `v2_3_0`, `v2_2_1` and `transport`. Application code uses the `v2_3_0` types only: the client and server translate for 2.2.1 and 2.1.1 partners and report what was lost or assumed. Every OCPI number is an exact decimal, never a float. OCPI 3.0 is unreleased and not modelled.
+Install with `cargo add ocpi-kit`; default features are `v2_3_0`, `v2_2_1` and `transport`. Application code uses the `v2_3_0` types only: the client and server translate for 2.2.1 and 2.1.1 partners and report what was lost or assumed. Every OCPI number is an exact decimal, never a float, and one read from the wire is at most 10^14, so sums and products of a partner's numbers do not overflow. OCPI 3.0 is unreleased and not modelled.
 
 ## Start
 
@@ -23,6 +23,7 @@ Install with `cargo add ocpi-kit`; default features are `v2_3_0`, `v2_2_1` and `
 ## Concepts
 
 - [Versions and conversion](https://hupe1980.github.io/ocpi-kit/docs/concepts/versions/): 2.1.1, 2.2.1 and 2.3.0, and what each crossing costs
+- [Numbers and money](https://hupe1980.github.io/ocpi-kit/docs/concepts/numbers/): exact decimals, `exact-json`, the range
 - [Reading a CDR](https://hupe1980.github.io/ocpi-kit/docs/concepts/reading-a-cdr/): period boundaries, signed data, identity
 - [Reconciling an invoice](https://hupe1980.github.io/ocpi-kit/docs/concepts/invoice-reconciliation/): add up the CDRs behind an invoice
 - [eMAIDs and EVSE IDs](https://hupe1980.github.io/ocpi-kit/docs/concepts/identifiers/): formats, check character, whitelist keys
@@ -30,6 +31,7 @@ Install with `cargo add ocpi-kit`; default features are `v2_3_0`, `v2_2_1` and `
 ## Reference
 
 - [API documentation](https://docs.rs/ocpi-kit)
+- [Telemetry](https://hupe1980.github.io/ocpi-kit/docs/reference/telemetry/): the span fields, and following a request through a hub
 - [Security](https://hupe1980.github.io/ocpi-kit/docs/reference/security/)
 - [Spec errata](https://hupe1980.github.io/ocpi-kit/docs/reference/errata/)
 - [Source](https://github.com/hupe1980/ocpi-kit)

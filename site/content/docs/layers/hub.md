@@ -74,7 +74,8 @@ SHALL NOT be used in combination with Broadcast Push"*) and a write on a Sender 
 
 ## Rules the hub keeps
 
-* **A new `X-Request-ID`, the same `X-Correlation-ID`** on every forwarded request.
+* **A new `X-Request-ID`, the same `X-Correlation-ID`** on every forwarded request, and a
+  [span](@/docs/reference/telemetry.md#one-hub-hop) that connects the old id to the new one.
 * **`last_updated` is never touched.** *"When OCPI Objects are sent via Hubs, the `last_updated`
   fields SHALL NOT be updated by the Hub."*
 * **`GET` is never broadcast.**
