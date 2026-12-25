@@ -85,6 +85,38 @@ pub enum BridgeError {
         /// Why.
         reason: String,
     },
+    /// A merge patch writes a field the sender's version does not define, under a name the other
+    /// version gives a meaning. An undocumented field neither version knows crosses unchanged.
+    #[error("an OCPI {version} {kind} has no `{field}`{}", renamed(*.known_as))]
+    UnknownField {
+        /// The version the patch is written in.
+        version: VersionNumber,
+        /// The object being patched.
+        kind: ObjectKind,
+        /// The field it does not have.
+        field: String,
+        /// What that version calls it, when it has it under another name.
+        known_as: Option<&'static str>,
+    },
+}
+
+fn renamed(name: Option<&str>) -> String {
+    name.map_or_else(String::new, |name| format!("; it writes `{name}`"))
+}
+
+/// Why a request body could not be carried, by who can do something about it.
+///
+/// The specification draws the line: `2xxx` is *"the client did something wrong"*, `3xxx` a message
+/// that *"was syntactically correct but could not be processed by the server"*.
+///
+/// Spec: 2.3.0 §status_codes
+#[cfg(any(feature = "server", feature = "hub"))]
+#[derive(Debug)]
+pub(crate) enum Uncarried {
+    /// The document is wrong in the version its sender speaks.
+    Sender(BridgeError),
+    /// The document is right, and this crossing cannot express it.
+    Crossing(BridgeError),
 }
 
 /// Where a version sits among the ones this build translates between, oldest first.
@@ -421,9 +453,9 @@ impl ObjectKind {
     ///
     /// # Errors
     ///
-    /// Returns [`BridgeError::Refused`] naming the first field that cannot cross alone. The
-    /// recovery the specification prescribes for a refused `PATCH` is to `GET` the object and
-    /// `PUT` it back.
+    /// Returns [`BridgeError::Refused`] naming the first field that cannot cross alone: `PUT` the
+    /// whole object instead. [`BridgeError::UnknownField`] when `from` does not define the field,
+    /// and [`BridgeError::Decode`] when a value is malformed: a `PUT` would not help either.
     pub fn patch(
         self,
         from: &VersionNumber,
@@ -449,6 +481,12 @@ impl ObjectKind {
         for &legacy_step in steps {
             let mut out = serde_json::Map::with_capacity(fields.len());
             for (field, value) in fields {
+                let unknown = |known_as| BridgeError::UnknownField {
+                    version: from.clone(),
+                    kind: self,
+                    field: field.clone(),
+                    known_as,
+                };
                 let refuse = || BridgeError::Refused {
                     kind: self,
                     pointer: format!("/{field}"),
@@ -466,15 +504,32 @@ impl ObjectKind {
                             out.insert(name, value)
                         }
                         PatchField::Refused => return Err(refuse()),
+                        PatchField::Unknown => {
+                            let known_as = match legacy::patch_field(self, &field, !upward) {
+                                PatchField::Renamed(name) => Some(name),
+                                _ => None,
+                            };
+                            return Err(unknown(known_as));
+                        }
                     };
                 } else if self == Self::Session && field == "total_cost" && !value.is_null() {
                     let price = if upward {
-                        up::<crate::v2_2_1::types::Price, crate::v2_3_0::types::Price>(self, value)?
+                        up::<crate::v2_2_1::types::Price, crate::v2_3_0::types::Price>(self, value)
                     } else {
-                        down::<crate::v2_3_0::types::Price, crate::v2_2_1::types::Price>(self, value)?
+                        down::<crate::v2_3_0::types::Price, crate::v2_2_1::types::Price>(self, value)
                     };
+                    let price = price.map_err(|error| match error {
+                        BridgeError::Decode { kind, message, .. } => BridgeError::Decode {
+                            version: from.clone(),
+                            kind,
+                            message: format!("/total_cost: {message}"),
+                        },
+                        other => other,
+                    })?;
                     lossy.absorb("/total_cost", price.lossy);
                     out.insert(field, price.value);
+                } else if upward && self.new_in_2_3_0().contains(&field.as_str()) {
+                    return Err(unknown(None));
                 } else if self.divergent_fields().contains(&field.as_str()) && field != "total_cost" {
                     return Err(refuse());
                 } else {
@@ -484,6 +539,43 @@ impl ObjectKind {
             fields = out;
         }
         Ok(Converted::new(Value::Object(fields), lossy))
+    }
+
+    /// Translates a request body: a merge patch field by field, anything else as a whole.
+    ///
+    /// The server edge and the hub both take the verdict from here, so a document is judged the
+    /// same whichever way it came.
+    #[cfg(any(feature = "server", feature = "hub"))]
+    pub(crate) fn carry_request(
+        self,
+        is_patch: bool,
+        from: &VersionNumber,
+        to: &VersionNumber,
+        body: Value,
+        parties: Option<&Parties>,
+    ) -> Result<Converted<Value>, Uncarried> {
+        let carried =
+            if is_patch { self.patch(from, to, body) } else { self.bridge_with(from, to, body, parties) };
+        carried.map_err(|error| match error {
+            BridgeError::Unsupported { .. } | BridgeError::PartiesRequired { .. } => {
+                Uncarried::Crossing(error)
+            }
+            // A whole object that is refused lacks what its own version requires; a patch that is
+            // refused may be correct.
+            BridgeError::Refused { .. } if is_patch => Uncarried::Crossing(error),
+            _ => Uncarried::Sender(error),
+        })
+    }
+
+    /// The [`divergent_fields`](Self::divergent_fields) of a patchable object that 2.2.1 does not
+    /// have at all.
+    const fn new_in_2_3_0(self) -> &'static [&'static str] {
+        match self {
+            Self::Location => &["parking_places", "help_phone"],
+            Self::Evse => &["parking", "accepted_service_providers"],
+            Self::Connector => &["capabilities"],
+            _ => &[],
+        }
     }
 
     /// The top-level fields of this object whose shape or presence differs between 2.2.1 and
@@ -675,6 +767,158 @@ mod tests {
             }
             other => panic!("{other}"),
         }
+    }
+
+    /// The names a patch is refused for, held against the typed models: one said to be unknown to a
+    /// version must land in that object's `extensions`, and one merely refused must not.
+    #[cfg(all(feature = "v2_1_1", feature = "testkit"))]
+    #[test]
+    fn a_patch_field_is_unknown_exactly_when_the_typed_model_does_not_have_it() {
+        use crate::testkit::sample;
+        use crate::{v2_1_1, v2_2_1, v2_3_0};
+
+        type Undocumented = fn(&Value, &str) -> bool;
+        fn undocumented<T: DeserializeOwned + Serialize>(sample: &Value, field: &str) -> bool {
+            // No OCPI field takes an array of arrays, so a documented one fails to decode.
+            let odd = json!([[0]]);
+            let mut with = sample.clone();
+            with[field] = odd.clone();
+            serde_json::from_value::<T>(with)
+                .is_ok_and(|object| serde_json::to_value(object).is_ok_and(|object| object[field] == odd))
+        }
+        let old = |kind: ObjectKind, value: Value| {
+            kind.bridge(&VersionNumber::V2_3_0, &VersionNumber::V2_2_1, value).unwrap().value
+        };
+        let location = serde_json::to_value(sample::location("LOC1").unwrap()).unwrap();
+        let session = serde_json::to_value(sample::session("S1").unwrap()).unwrap();
+        let token = serde_json::to_value(sample::token("T1").unwrap()).unwrap();
+        let legacy = serde_json::to_value(sample::v2_1_1::location("LOC1").unwrap()).unwrap();
+        let evse = |l: &Value| l["evses"][0].clone();
+        let connector = |l: &Value| l["evses"][0]["connectors"][0].clone();
+
+        let mut names: Vec<String> = Vec::new();
+        for object in [&location, &evse(&location), &connector(&location), &session, &token, &legacy] {
+            names.extend(object.as_object().unwrap().keys().cloned());
+        }
+        for name in [
+            "auth_id",
+            "cdr_token",
+            "location",
+            "location_id",
+            "authorization_reference",
+            "start_datetime",
+            "end_datetime",
+            "start_date_time",
+            "end_date_time",
+            "total_cost",
+            "voltage",
+            "amperage",
+            "max_voltage",
+            "max_amperage",
+            "tariff_id",
+            "tariff_ids",
+            "max_electric_power",
+            "contract_id",
+            "group_id",
+            "default_profile_type",
+            "energy_contract",
+            "type",
+            "parking_type",
+            "publish",
+            "publish_allowed_to",
+            "state",
+            "time_zone",
+            "postal_code",
+            "opening_times",
+            "energy_mix",
+            "help_phone",
+            "parking_places",
+            "parking",
+            "accepted_service_providers",
+            "capabilities",
+            "evses",
+            "connectors",
+            "evse_uid",
+            "connector_id",
+            "country_code",
+            "party_id",
+        ] {
+            names.push(name.to_owned());
+        }
+        let cases: [(ObjectKind, VersionNumber, Value, Undocumented); 10] = [
+            (
+                ObjectKind::Location,
+                VersionNumber::V2_1_1,
+                legacy.clone(),
+                undocumented::<v2_1_1::locations::Location>,
+            ),
+            (ObjectKind::Evse, VersionNumber::V2_1_1, evse(&legacy), undocumented::<v2_1_1::locations::Evse>),
+            (
+                ObjectKind::Connector,
+                VersionNumber::V2_1_1,
+                connector(&legacy),
+                undocumented::<v2_1_1::locations::Connector>,
+            ),
+            (
+                ObjectKind::Session,
+                VersionNumber::V2_1_1,
+                serde_json::to_value(sample::v2_1_1::session("S1").unwrap()).unwrap(),
+                undocumented::<v2_1_1::sessions::Session>,
+            ),
+            (
+                ObjectKind::Token,
+                VersionNumber::V2_1_1,
+                serde_json::to_value(sample::v2_1_1::token("T1").unwrap()).unwrap(),
+                undocumented::<v2_1_1::tokens::Token>,
+            ),
+            (
+                ObjectKind::Location,
+                VersionNumber::V2_2_1,
+                old(ObjectKind::Location, location.clone()),
+                undocumented::<v2_2_1::locations::Location>,
+            ),
+            (
+                ObjectKind::Evse,
+                VersionNumber::V2_2_1,
+                old(ObjectKind::Evse, evse(&location)),
+                undocumented::<v2_2_1::locations::Evse>,
+            ),
+            (
+                ObjectKind::Connector,
+                VersionNumber::V2_2_1,
+                old(ObjectKind::Connector, connector(&location)),
+                undocumented::<v2_2_1::locations::Connector>,
+            ),
+            (
+                ObjectKind::Session,
+                VersionNumber::V2_3_0,
+                session.clone(),
+                undocumented::<v2_3_0::sessions::Session>,
+            ),
+            (ObjectKind::Token, VersionNumber::V2_3_0, token.clone(), undocumented::<v2_3_0::tokens::Token>),
+        ];
+        let (mut unknown, mut refused) = (0, 0);
+        for (kind, from, sample, undocumented) in cases {
+            let to =
+                if from == VersionNumber::V2_3_0 { VersionNumber::V2_1_1 } else { VersionNumber::V2_3_0 };
+            for name in &names {
+                match kind.patch(&from, &to, json!({ name: null })) {
+                    Err(BridgeError::UnknownField { known_as, .. }) => {
+                        unknown += 1;
+                        assert!(undocumented(&sample, name), "OCPI {from} {kind} has `{name}`");
+                        if let Some(real) = known_as {
+                            assert!(!undocumented(&sample, real), "OCPI {from} {kind} has no `{real}`");
+                        }
+                    }
+                    Err(BridgeError::Refused { .. }) => {
+                        refused += 1;
+                        assert!(!undocumented(&sample, name), "OCPI {from} {kind} has no `{name}`");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(unknown > 30 && refused > 10, "{unknown} unknown, {refused} refused");
     }
 
     #[test]

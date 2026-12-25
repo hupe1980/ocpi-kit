@@ -410,6 +410,61 @@ async fn a_hub_carries_a_message_between_two_versions_and_says_what_it_cost() {
 }
 
 #[tokio::test]
+async fn a_hub_carries_a_patch_between_two_versions() {
+    use ocpi_kit::hub::{ConnectedPlatform, Forwardable, Forwarder, RoutingTable};
+    use ocpi_kit::transport::{RequestIds, RoutingHeaders};
+    use ocpi_kit::v2_3_0::hub_client_info::ConnectionStatus;
+
+    for (from, to) in
+        [(VersionNumber::V2_3_0, VersionNumber::V2_2_1), (VersionNumber::V2_2_1, VersionNumber::V2_3_0)]
+    {
+        let downstream = start(to.clone()).await;
+        let client = client();
+        let table = RoutingTable::new();
+        table.upsert(ConnectedPlatform {
+            platform_id: "cpo".to_owned(),
+            status: ConnectionStatus::Connected,
+            peer: peer_at(&downstream.base, to.clone()),
+        });
+        let forwarder =
+            Forwarder::new(client.transport(), &table, PartyRef::new("NL", "HUB").expect("valid party"));
+        let relay = async |patch: serde_json::Value| {
+            let request = Forwardable {
+                method: http::Method::PATCH,
+                module: ModuleId::Locations,
+                interface: InterfaceRole::Receiver,
+                path: "DE/ABC/LOC1".to_owned(),
+                query: None,
+                routing: RoutingHeaders { to: Some(test_cpo()), from: test_msp() },
+                ids: RequestIds::generate(),
+                body: Some(serde_json::to_vec(&patch).expect("JSON")),
+                version: from.clone(),
+            };
+            let routing = RoutingHeaders::new(test_msp(), test_cpo());
+            forwarder.relay(&request, &test_cpo(), routing).await.outcome
+        };
+        let at = "2024-01-15T10:00:00Z";
+        let answer = relay(serde_json::json!({"name": "Gent Noord", "last_updated": at})).await;
+        assert!(answer.expect("relayed").is_success(), "{from} to {to}");
+        let stored = || downstream.cpo.locations.get("LOC1").expect("still there");
+        assert_eq!(stored().name.as_deref(), Some("Gent Noord"), "{from} to {to}");
+
+        // Refused by the hub, before the receiving party is called: `evses` differ between the
+        // two versions, and `help_phone` is a field only 2.3.0 has.
+        let before = stored();
+        let refused = relay(serde_json::json!({"evses": [], "last_updated": at})).await;
+        let error = refused.expect_err("evses cannot cross alone");
+        assert_eq!(error.status_code().get(), 4000, "{error}");
+        assert!(error.to_string().contains("PUT"), "{error}");
+        let refused = relay(serde_json::json!({"help_phone": "+31", "last_updated": at})).await;
+        let error = refused.expect_err("help_phone cannot cross alone");
+        let code = if from == VersionNumber::V2_2_1 { 2001 } else { 4000 };
+        assert_eq!(error.status_code().get(), code, "{from} to {to}: {error}");
+        assert_eq!(stored(), before);
+    }
+}
+
+#[tokio::test]
 async fn a_hub_reports_what_a_downgrade_cost_in_the_status_message() {
     use ocpi_kit::hub::{ConnectedPlatform, Forwardable, Forwarder, RoutingTable};
     use ocpi_kit::transport::{RequestIds, RoutingHeaders};

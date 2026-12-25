@@ -32,6 +32,21 @@ let peer = peer.register(client.transport(), &my_credentials).await?;
 ```
 
 You cannot call a module endpoint on a `Registration`, because the endpoints are not known yet.
+### When a partner registers with you
+
+The partner POSTs its credentials to your handler. Read its versions with the token in them, and
+answer with yours; `into_peer` gives you the `Peer` without a `register` call:
+
+```rust
+let selected = Registration::new(theirs.url.clone(), CredentialsToken::new(theirs.token.as_str())?)
+    .discover(client.transport()).await?
+    .select(client.transport(), &version).await?;
+let peer = selected.into_peer(&theirs, &ours)?;
+```
+
+`discover` tries the token unencoded when the Base64 form is refused, and the `Peer` keeps using the
+form that worked. Storing the registration yourself? `selected.quirks().send_unencoded_token`.
+
 `PeerState` carries the predicates for the two 405 rules the server side needs, since only the
 implementation knows whether a peer is already registered.
 

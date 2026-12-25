@@ -8,6 +8,7 @@ seo_title = "Convert between OCPI 2.1.1, 2.2.1 and 2.3.0 in Rust"
 faq = [
   { q = "What is the difference between OCPI 2.2.1 and 2.3.0?", a = "The biggest one is money: 2.3.0 replaces `Price` `{excl_vat, incl_vat}` with `{before_taxes, taxes[]}` and makes `Tariff.tax_included` required. It also replaces the HUB role with `hub_party_id`, adds richer parking data and, in edition 2, Payments and Invoice Reconciliation." },
   { q = "What is the difference between OCPI 2.1.1 and 2.2.1?", a = "2.1.1 objects carry no `country_code` and `party_id`, its credentials name one party and no role, and it has no message routing, so no hubs. Costs are bare numbers excluding VAT, and Sessions and CDRs embed a whole Location instead of naming it." },
+  { q = "Why is a PATCH refused between two OCPI versions?", a = "A merge patch crosses field by field. `2001` means the patch writes a field its own version does not have, or a malformed value: correct it. `3000`, or `4000` from a hub, means the field is right and cannot be translated alone: `PUT` the whole object." },
   { q = "Which Location does an OCPI 2.1.1 Session contain?", a = "The one the session took place at, with only the EVSE and connector used. `put_session_at(&owner, &session, &location)` builds that from your Location; `put_session` writes reported placeholders." },
 ]
 +++
@@ -41,7 +42,7 @@ while let Some(tariff) = tariffs.next().await? {
 }
 ```
 
-Load-bearing, not a convenience: OCPI 2.3.0 made `Tariff.tax_included` **required** and a 2.2.1
+This is not optional: OCPI 2.3.0 made `Tariff.tax_included` **required** and a 2.2.1
 Tariff does not have it, so a library that models both versions and translates neither cannot decode
 a Tariff from most of the market. The handshake is bridged for the same reason — a 2.2.1 hub's
 `Credentials` carries a `HUB` role the 2.3.0 `Role` enum does not have.
@@ -113,8 +114,17 @@ by field instead, with `ObjectKind::patch(&from, &to, patch)`:
 * a field both versions write the same way crosses unchanged — an EVSE status update above all;
 * a field that translates on its own is translated: a Session's `total_cost`, and the fields 2.1.1
   names differently (`auth_id`, `start_datetime`, a connector's `voltage`);
-* any other field the versions disagree about refuses the whole patch, and the message names the
-  field. The sender's way out is the specification's: `PUT` the whole object.
+* any other field the versions disagree about refuses the whole patch, and the message names it.
+
+Who has to act decides the answer, at the server edge and at a hub alike:
+
+| The patch | Answer | Way out |
+|---|---|---|
+| writes a field the sender's version does not have, such as `end_date_time` in 2.1.1 | `2001`, naming the right field where there is one | correct the patch |
+| carries a malformed value | `2001` | correct the patch |
+| is right, and the field cannot cross alone, such as a 2.1.1 Location's `type` | `3000`; from a hub `4000` | `PUT` the whole object |
+
+A field neither version knows is a vendor extension and crosses unchanged.
 
 ## OCPI 2.1.1
 

@@ -27,7 +27,7 @@ use http::StatusCode as HttpStatus;
 
 use crate::convert::Lossy;
 use crate::convert::legacy::Parties;
-use crate::convert::wire::{ObjectKind, Payload};
+use crate::convert::wire::{ObjectKind, Payload, Uncarried};
 use crate::transport::headers::{AUTHORIZATION, header_str};
 use crate::transport::{CredentialsToken, OcpiError, RequestIds, StatusCode};
 use crate::{InterfaceRole, ModuleId, VersionNumber};
@@ -89,8 +89,7 @@ pub(crate) async fn edge(State(state): State<Arc<OcpiState>>, mut request: Reque
                 state.version(),
             )),
         };
-        let ids = RequestIds::from_headers_or_generate(request.headers());
-        return OcpiErrorResponse::new(error).with_ids(ids).into_response();
+        return refuse(error, request.headers());
     }
     let theirs = state.version().clone();
     let crossing = Crossing {
@@ -113,21 +112,28 @@ pub(crate) async fn edge(State(state): State<Arc<OcpiState>>, mut request: Reque
     if !state.advertises(&module, interface) {
         // Mounted for the other versions; this one does not list it.
         let unlisted = OcpiError::NotFound(format!("OCPI {} has no such endpoint here", crossing.theirs));
-        return OcpiErrorResponse::new(unlisted).into_response();
+        return refuse(unlisted, request.headers());
     }
     if !authenticated {
         return next.run(request).await;
     }
 
+    let headers = request.headers().clone();
     let request = match rewrite_request(request, &crossing, &module, interface, &below).await {
         Ok(request) => request,
-        Err(error) => return OcpiErrorResponse::new(error).into_response(),
+        Err(error) => return refuse(error, &headers),
     };
     let response = next.run(request).await;
     match rewrite_response(response, &crossing, &module, interface, &below).await {
         Ok(response) => response,
-        Err(error) => OcpiErrorResponse::new(error).into_response(),
+        Err(error) => refuse(error, &headers),
     }
+}
+
+/// An error answered here, with the ids of the request like every other response.
+fn refuse(error: OcpiError, request: &http::HeaderMap) -> Response {
+    let ids = RequestIds::from_headers_or_generate(request);
+    OcpiErrorResponse::new(error).with_ids(ids).into_response()
 }
 
 async fn rewrite_request(
@@ -150,14 +156,13 @@ async fn rewrite_request(
     }
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|e| OcpiError::MalformedJson(e.to_string()))?;
-    let converted = if parts.method == http::Method::PATCH {
-        // A merge patch is not an object: it crosses field by field or not at all.
-        kind.patch(theirs, &crate::CANONICAL_VERSION, value)
-            .map_err(|e| OcpiError::Unsupported(e.to_string()))?
-    } else {
-        kind.bridge_with(theirs, &crate::CANONICAL_VERSION, value, crossing.parties.as_ref())
-            .map_err(|e| OcpiError::Decode { path: "/".to_owned(), message: e.to_string() })?
-    };
+    let is_patch = parts.method == http::Method::PATCH;
+    let converted = kind
+        .carry_request(is_patch, theirs, &crate::CANONICAL_VERSION, value, crossing.parties.as_ref())
+        .map_err(|error| match error {
+            Uncarried::Sender(e) => OcpiError::Decode { path: "/".to_owned(), message: e.to_string() },
+            Uncarried::Crossing(e) => OcpiError::Unsupported(e.to_string()),
+        })?;
     let bytes = serde_json::to_vec(&converted.value).map_err(|e| OcpiError::MalformedJson(e.to_string()))?;
     parts.headers.remove(http::header::CONTENT_LENGTH);
     crossing.report(kind, &converted.lossy);
